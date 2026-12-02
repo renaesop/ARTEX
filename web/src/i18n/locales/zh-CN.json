@@ -2793,5 +2793,6 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "共享浏览器会在智能体首次使用浏览器工具时启动。现在启动它，可在任务运行前先登录目标。",
   "Start browser": "启动浏览器",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "在视图中点击和输入。在您点击“交还”之前，智能体的浏览器工具会暂停。",
-  "Clicking or typing in the view takes control from the agent.": "在视图中点击或输入会从智能体手中接管控制。"
+  "Clicking or typing in the view takes control from the agent.": "在视图中点击或输入会从智能体手中接管控制。",
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "本任务启用的域名/IP/CIDR Allow 规则可替代目标审批，Block 仍优先。域名（模糊）支持 * 通配符（例如 *.example.com）；不含 * 时保留包含匹配。*.example.com 不包含 example.com。沙箱范围变更在下一次运行时生效。"
 }

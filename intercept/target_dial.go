@@ -58,6 +58,25 @@ func PinnedDialer(toolName string, scoped bool) func(ctx context.Context, networ
 	}
 }
 
+type resolvedDialKey struct{}
+type resolvedDialTarget struct {
+	target Target
+	ip     netip.Addr
+	at     time.Time
+}
+
+// WithResolvedDialTarget binds a trusted caller's DNS result to one dial. The
+// caller must have checked this address against its egress policy. PinnedDialer
+// preserves the original name for approval/block rules and only dials this IP.
+// The binding is ignored for a different destination or port.
+func WithResolvedDialTarget(ctx context.Context, addr string, ip netip.Addr) context.Context {
+	target, err := addrTarget("tcp", addr)
+	if err != nil || !ip.IsValid() {
+		return ctx
+	}
+	return context.WithValue(ctx, resolvedDialKey{}, resolvedDialTarget{target: target, ip: ip.Unmap(), at: time.Now().UTC()})
+}
+
 // GateOn reports whether ctx carries a target scope whose gate is on.
 func GateOn(ctx context.Context) bool {
 	_, on := renderedScope(ctx)
@@ -86,10 +105,16 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 		res := undeterminedTarget(ctx, scope, toolName, input, "the address of the connection could not be read ("+err.Error()+")")
 		return nil, &dialError{code: res.Code, target: addr, reason: res.Reason}
 	}
+	var resolved *resolvedDialTarget
+	if binding, ok := ctx.Value(resolvedDialKey{}).(resolvedDialTarget); ok &&
+		t.Kind == TargetIP && t.Host == binding.ip.String() && t.Port == binding.target.Port {
+		resolved = &binding
+		t = binding.target
+	}
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true}
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, resolved: resolved}
 	unpinned, res := c.run([]Target{t})
 	if res.Code != "" {
 		return nil, blocked(res)
@@ -102,6 +127,9 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 			res.Reason = notCovered(unpinned[0], scope)
 		}
 		return nil, blocked(res)
+	}
+	if resolved != nil {
+		return i.dialAddrs(ctx, network, []string{resolved.ip.String()}, t.Port)
 	}
 	switch ct := c.checked[0]; ct.cover {
 	case coverDerived, coverNameOnly:

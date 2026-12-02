@@ -2793,5 +2793,6 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "Paylaşılan tarayıcı, bir ajan ilk kez bir tarayıcı aracı kullandığında başlar. Bir görev çalışmadan önce hedefte oturum açmak için şimdi başlatın.",
   "Start browser": "Tarayıcıyı başlat",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Görünümde tıklayın ve yazın. Geri ver'e basana kadar ajanın tarayıcı araçları duraklatılır.",
-  "Clicking or typing in the view takes control from the agent.": "Görünümde tıklamak veya yazmak kontrolü ajandan alır."
+  "Clicking or typing in the view takes control from the agent.": "Görünümde tıklamak veya yazmak kontrolü ajandan alır.",
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "Etkin etki alanı/IP/CIDR İzin Ver kuralları bu görev için hedef onayının yerini alır; Engelle kuralları önceliklidir. Etki alanı (bulanık), * joker karakterini destekler (örneğin *.example.com); * olmadan alt dize eşleşmesi korunur. *.example.com, example.com alanını kapsamaz. Sandbox kapsam değişiklikleri sonraki çalıştırmada uygulanır."
 }

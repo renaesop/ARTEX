@@ -34,8 +34,9 @@ const literalResolver = "literal"
 // targetStore is what the gate reads and writes. The database implements it.
 type targetStore interface {
 	// BlockRules returns the asset block rules that apply to the scope: the
-	// global ones and, for a task, its own. Allow rules play no role in the gate.
+	// global ones and, for a task, its own.
 	BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error)
+	TaskAllowRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error)
 	// ActivePins returns the active pins that may cover (host, port) in scope,
 	// the pin on the exact port first.
 	ActivePins(scope db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error)
@@ -57,6 +58,14 @@ func (s dbTargetStore) BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptR
 		return nil, err
 	}
 	return append(rules, block...), nil
+}
+
+func (s dbTargetStore) TaskAllowRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
+	if scope.TaskID == 0 {
+		return nil, nil
+	}
+	_, allow, err := s.d.Assets().TaskInterceptRulesSplit(scope.TaskID)
+	return allow, err
 }
 
 func (s dbTargetStore) ActivePins(scope db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error) {
@@ -114,17 +123,19 @@ type targetCheck struct {
 	redirectFrom string
 	// fresh makes every lookup skip the cache: the decision of a connection
 	// (dialTarget) compares the answer it is about to dial.
-	fresh bool
+	fresh    bool
+	resolved *resolvedDialTarget // trusted sandbox DNS result, bound to this dial
 	// checked is what the run decided about each target, read by dialTarget.
 	checked []*checkedTarget
 }
 
 // What let a target pass, recorded in checkedTarget.cover.
 const (
-	coverDerived  = "derived"   // an exemption derived from the configuration
-	coverStored   = "stored"    // a stored exemption that holds
-	coverPin      = "pin"       // a pin that holds every resolved address
-	coverNameOnly = "name_only" // a pin that is name-only for this call
+	coverDerived   = "derived"    // an exemption derived from the configuration
+	coverStored    = "stored"     // a stored exemption that holds
+	coverTaskAllow = "task_allow" // current task rule authorizes the named target
+	coverPin       = "pin"        // a pin that holds every resolved address
+	coverNameOnly  = "name_only"  // a pin that is name-only for this call
 )
 
 // checkedTarget is one target of the call and what the gate learned about it.
@@ -157,6 +168,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	rules, err := i.targets.BlockRules(c.ref)
 	if err != nil {
 		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the asset rules could not be read: "+err.Error())
+	}
+	allow, err := i.targets.TaskAllowRules(c.ref)
+	if err != nil {
+		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the task allow rules could not be read: "+err.Error())
 	}
 	ex, err := i.loadExemptions()
 	if err != nil {
@@ -237,6 +252,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		if ct.err != nil {
 			return c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
 		}
+		if rule, hit := taskAllowRule(allow, ct); hit {
+			ct.cover = coverTaskAllow
+			uses = append(uses, func() { c.taskAllowUsed(ct, rule) })
+			continue
+		}
 		pins, err := i.targets.ActivePins(c.ref, ct.Host, ct.Port)
 		if err != nil {
 			return c.block(TargetGateUnavailable, "gate_unavailable", ct, "the pins could not be read: "+err.Error())
@@ -297,6 +317,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 
 // resolve fills the addresses of a name. fresh skips the cache.
 func (c *targetCheck) resolve(ct *checkedTarget, fresh bool) {
+	if c.resolved != nil && ct.Host == c.resolved.target.Host && ct.Port == c.resolved.target.Port {
+		ct.ips, ct.resolver, ct.resolvedAt, ct.err = []string{c.resolved.ip.String()}, "sandbox", c.resolved.at, nil
+		return
+	}
 	ct.resolver = c.i.resolve.name()
 	res, err := c.i.resolve.lookup(c.ctx, ct.Host, fresh)
 	ct.ips, ct.resolvedAt, ct.err = res.ips, res.at, err
@@ -359,6 +383,45 @@ func (c *targetCheck) pinUsed(ct *checkedTarget, pin *db.TargetPin, nameOnly boo
 	t := ct.audit("pin_match")
 	t.PinID, t.PinVersion, t.PinnedIPs, t.NameOnlyEffective = pin.ID, pin.Version, pin.PinnedIPs, pin.NameOnlyEffective || nameOnly
 	c.log("allowed", fmt.Sprintf("Target %s is covered by pin v%d of %s.", ct.Target, pin.Version, c.scope.scopeName()), "", t)
+}
+
+// taskAllowRule authorizes the declared host, not other hosts sharing its IP.
+// URL rules remain asset filters: granting an entire host from a path rule would
+// silently widen its scope. A CIDR grant must contain the entire requested range.
+func taskAllowRule(rules []db.AssetInterceptRule, ct *checkedTarget) (db.AssetInterceptRule, bool) {
+	if ct.Kind == TargetCIDR {
+		requested, err := netip.ParsePrefix(ct.Host)
+		if err != nil {
+			return db.AssetInterceptRule{}, false
+		}
+		for _, r := range rules {
+			if !r.Enabled || r.Kind != "cidr" {
+				continue
+			}
+			allowed, err := netip.ParsePrefix(strings.TrimSpace(r.Pattern))
+			if err == nil && allowed.Addr().BitLen() == requested.Addr().BitLen() && allowed.Bits() <= requested.Bits() && allowed.Contains(requested.Masked().Addr()) {
+				return r, true
+			}
+		}
+		return db.AssetInterceptRule{}, false
+	}
+	var domains, ips []string
+	if ct.Kind == TargetDomain {
+		domains = []string{ct.Host}
+	} else if ct.Kind == TargetIP {
+		ips = []string{ct.Host}
+	}
+	rule, _, hit := db.MatchAssetInterceptRules(rules, domains, ips, nil)
+	return rule, hit
+}
+
+func (c *targetCheck) taskAllowUsed(ct *checkedTarget, rule db.AssetInterceptRule) {
+	digest := digestInput([]byte(fmt.Sprintf("%d|%s|%s", rule.ID, rule.Kind, rule.Pattern)))
+	key := "task_allow|" + c.scope.scopeName() + "|" + db.TargetKey(ct.Host, ct.Port) + "|" + digest
+	if _, seen := c.i.firstUse.LoadOrStore(key, true); seen {
+		return
+	}
+	c.log("allowed", fmt.Sprintf("Target %s is authorized by task allow rule %d. %s", ct.Target, rule.ID, rule.Reason()), digest, ct.audit("task_allow"))
 }
 
 // blockRule matches the asset block rules against a target: its name, and its

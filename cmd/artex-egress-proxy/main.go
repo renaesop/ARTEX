@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -39,6 +40,11 @@ func main() {
 	policy, err := sandbox.NewEgressPolicy(taskID, domains, cidrs, logger)
 	if err != nil {
 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
+	}
+	if raw := os.Getenv("ARTEX_SCOPE_DOMAIN_RULES"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &policy.DomainRules); err != nil {
+			log.Fatalf("[egress-proxy] invalid domain rules: %v", err)
+		}
 	}
 	proxy := sandbox.NewEgressProxy(policy)
 

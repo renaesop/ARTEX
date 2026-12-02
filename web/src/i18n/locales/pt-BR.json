@@ -2793,5 +2793,6 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.",
   "Start browser": "Start browser",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Click and type in the view. Agent browser tools are paused until you press Hand back.",
-  "Clicking or typing in the view takes control from the agent.": "Clicking or typing in the view takes control from the agent."
+  "Clicking or typing in the view takes control from the agent.": "Clicking or typing in the view takes control from the agent.",
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "As regras Permitir de domínio/IP/CIDR ativadas substituem a aprovação do alvo nesta tarefa; Bloquear continua tendo prioridade. Domínio (difuso) aceita curingas * (por exemplo, *.example.com); sem *, mantém a correspondência por trecho. *.example.com não inclui example.com. Alterações no escopo do sandbox entram em vigor na próxima execução."
 }

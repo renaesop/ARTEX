@@ -19,6 +19,7 @@ import (
 type fakeStore struct {
 	mu     sync.Mutex
 	rules  []db.AssetInterceptRule
+	allow  []db.AssetInterceptRule
 	pins   []*db.TargetPin
 	exempt []db.TargetExemption
 	fail   map[string]error // by method name
@@ -35,6 +36,13 @@ func (s *fakeStore) read(method string) error {
 
 func (s *fakeStore) BlockRules(db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
 	return s.rules, s.read("BlockRules")
+}
+
+func (s *fakeStore) TaskAllowRules(ref db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
+	if ref.TaskID == 0 {
+		return nil, nil
+	}
+	return s.allow, s.read("TaskAllowRules")
 }
 
 func (s *fakeStore) ActivePins(_ db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error) {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // Pinned environment variables, defaults, limits, and labels from CONTRACT.md.
@@ -62,12 +64,13 @@ var (
 
 // ExecRequest is the request body for POST /v1/tasks/{id}/exec.
 type ExecRequest struct {
-	Argv         []string          `json:"argv"`
-	Workdir      string            `json:"workdir,omitempty"`
-	TimeoutMS    int               `json:"timeout_ms,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	ScopeDomains []string          `json:"scope_domains,omitempty"`
-	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	Argv             []string           `json:"argv"`
+	Workdir          string             `json:"workdir,omitempty"`
+	TimeoutMS        int                `json:"timeout_ms,omitempty"`
+	Env              map[string]string  `json:"env,omitempty"`
+	ScopeDomains     []string           `json:"scope_domains,omitempty"`
+	ScopeCIDRs       []string           `json:"scope_cidrs,omitempty"`
+	ScopeDomainRules []domainmatch.Rule `json:"scope_domain_rules,omitempty"`
 }
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.

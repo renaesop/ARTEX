@@ -260,9 +260,9 @@ func TestSeededExemptionIsVoidOnPrivateAddress(t *testing.T) {
 	}
 }
 
-// Task allow rules play no role in the gate: they neither satisfy it nor
-// restrict it. Block rules, global and of the task, always win.
-func TestAllowRuleDoesNotSatisfyGate(t *testing.T) {
+// Task allows replace target approval without restricting existing pins.
+// Block rules, global and of the task, always win.
+func TestAllowRuleSatisfiesGate(t *testing.T) {
 	d := targetTestDB(t)
 	ic, res := pgGate(t, d)
 	scope := taskScope(t, d, ic, time.Minute)
@@ -276,11 +276,11 @@ func TestAllowRuleDoesNotSatisfyGate(t *testing.T) {
 		}
 	}
 
-	// An allow rule on the host does not replace the approval.
+	// An enabled allow on the host replaces the approval.
 	rule("allow", "exact_domain", "app.example.com")
 	reqs, out := ic.CheckTargets(context.Background(), scope, "WebFetch", fetchInput("https://app.example.com/"))
-	if out.Code != "" || len(reqs) != 1 || reqs[0].Reason != "no_pin" {
-		t.Fatalf("allow rule on the host: requests=%+v result=%+v, want a request", reqs, out)
+	if out.Code != "" || len(reqs) != 0 {
+		t.Fatalf("allow rule on the host: requests=%+v result=%+v, want a pass", reqs, out)
 	}
 	// A pinned host outside the allow list still passes: the whitelist is not
 	// applied at dispatch.

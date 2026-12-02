@@ -45,6 +45,11 @@ export function AssetInterceptRulesEditor({
   }
   return (
     <div className="grid gap-2">
+      <p className="text-muted-foreground text-xs">
+        {t(
+          "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.",
+        )}
+      </p>
       {value.map((r, i) => {
         const ph = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === r.kind)?.placeholder ?? "";
         return (

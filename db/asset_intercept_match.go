@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"golang.org/x/net/idna"
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // Matching/enforcement layer for asset interception rules. asset_intercept.go only
@@ -21,27 +21,14 @@ import (
 // Targets are canonicalized by the intercept layer with the same spelling, so a
 // rule stored as "Example.COM." must still match "example.com".
 func CanonicalInterceptDomain(s string) string {
-	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
-	if d == "" {
-		return ""
-	}
-	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
-		return ascii
-	}
-	return d
+	return domainmatch.Canonical(s)
 }
 
 // DomainSuffixPattern canonicalizes a domain_suffix pattern: the domain itself,
 // with one leading "*." or "." dropped, so "*.Example.com" and ".example.com"
 // both mean example.com and its subdomains. Empty when nothing is left.
 func DomainSuffixPattern(s string) string {
-	d := strings.TrimSpace(s)
-	if rest, ok := strings.CutPrefix(d, "*."); ok {
-		d = rest
-	} else {
-		d = strings.TrimPrefix(d, ".")
-	}
-	return CanonicalInterceptDomain(d)
+	return domainmatch.Suffix(s)
 }
 
 // CanonicalInterceptIP canonicalizes one side of an IP comparison: IPv4-mapped
@@ -108,13 +95,10 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 		return "", false
 	}
 	switch r.Kind {
-	case "exact_domain":
-		want := CanonicalInterceptDomain(p)
-		if want == "" {
-			return "", false
-		}
+	case "exact_domain", "domain_suffix", "fuzzy_domain":
+		rule := domainmatch.Rule{Kind: r.Kind, Pattern: p}
 		for _, d := range domains {
-			if CanonicalInterceptDomain(d) == want {
+			if rule.Match(d) {
 				return d, true
 			}
 		}
@@ -132,29 +116,6 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 		for _, u := range urls {
 			if strings.TrimSpace(u) == p {
 				return u, true
-			}
-		}
-	case "domain_suffix":
-		// The domain and its subdomains, on a label boundary: "example.com"
-		// matches "a.example.com" but not "a.example.com.evil.net" or
-		// "badexample.com", which fuzzy_domain's substring match lets through.
-		want := DomainSuffixPattern(p)
-		if want == "" {
-			return "", false
-		}
-		for _, d := range domains {
-			if cd := CanonicalInterceptDomain(d); cd == want || strings.HasSuffix(cd, "."+want) {
-				return d, true
-			}
-		}
-	case "fuzzy_domain":
-		lp := CanonicalInterceptDomain(p)
-		if lp == "" {
-			return "", false
-		}
-		for _, d := range domains {
-			if cd := CanonicalInterceptDomain(d); cd != "" && strings.Contains(cd, lp) {
-				return d, true
 			}
 		}
 	case "fuzzy_ip":

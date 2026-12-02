@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // DockerConfig configures the DockerBackend for artex-runner.
@@ -430,15 +432,21 @@ func (b *DockerBackend) localAuditDir(taskID string) string {
 	return filepath.Join(b.cfg.AuditRoot, taskID)
 }
 
-func scopeFingerprint(domains, cidrs []string) string {
+func scopeFingerprint(domains, cidrs []string, rules ...domainmatch.Rule) string {
 	d := append([]string(nil), domains...)
 	c := append([]string(nil), cidrs...)
 	sort.Strings(d)
 	sort.Strings(c)
-	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
+	var encoded []string
+	for _, rule := range rules {
+		raw, _ := json.Marshal(rule)
+		encoded = append(encoded, string(raw))
+	}
+	sort.Strings(encoded)
+	return strings.Join(d, ",") + "|" + strings.Join(c, ",") + "|" + strings.Join(encoded, "\n")
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, scopeRules ...domainmatch.Rule) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -460,7 +468,8 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+	sh := scopeFingerprint(scopeDomains, scopeCIDRs, scopeRules...)
+	rulesJSON, _ := json.Marshal(scopeRules)
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
@@ -511,6 +520,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				"ARTEX_TASK_ID=" + taskID,
 				"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
 				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+				"ARTEX_SCOPE_DOMAIN_RULES=" + string(rulesJSON),
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
@@ -609,7 +619,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
+	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.ScopeDomainRules...)
 	if err != nil {
 		return ExecResponse{}, err
 	}

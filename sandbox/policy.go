@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly
@@ -127,12 +129,13 @@ func (l *EgressLogger) Log(e EgressLogEntry) {
 const egressScopeHint = " (approve target in Task Scope; target-gate approval only clears the tool gate and does not widen worker egress)"
 
 type EgressPolicy struct {
-	TaskID   string
-	Domains  []string
-	CIDRs    []netip.Prefix
-	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
-	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger   *EgressLogger
+	TaskID      string
+	DomainRules []domainmatch.Rule
+	Domains     []string
+	CIDRs       []netip.Prefix
+	Resolver    func(ctx context.Context, host string) ([]netip.Addr, error)
+	Dialer      func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger      *EgressLogger
 }
 
 // NewEgressPolicy parses comma-separated domain suffixes and IP/CIDR entries.
@@ -189,6 +192,11 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "" {
 		return false
+	}
+	for _, rule := range p.DomainRules {
+		if rule.Match(h) {
+			return true
+		}
 	}
 	for _, suffix := range p.Domains {
 		if h == suffix || strings.HasSuffix(h, "."+suffix) {

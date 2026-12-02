@@ -12,6 +12,8 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
+
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // SandboxClient is the subset of *sandbox.Client used by the panel server & engine.
@@ -148,9 +150,9 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			var kind, pat string
 			if rows.Scan(&kind, &pat) == nil {
 				switch kind {
-				case "exact_domain", "domain_suffix":
-					addDom(pat)
-				case "cidr", "ip":
+				case "exact_domain", "domain_suffix", "fuzzy_domain":
+					info.ScopeDomainRules = append(info.ScopeDomainRules, domainmatch.Rule{Kind: kind, Pattern: pat})
+				case "cidr", "ip", "exact_ip":
 					addCIDR(pat)
 				}
 			}

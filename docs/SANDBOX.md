@@ -122,3 +122,28 @@ This behavior is surfaced explicitly rather than failing silently:
 
 - Migration `0023_task_scope_operator_approval.sql` adds `task_scope.approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE` and backfills `approved_by_operator = TRUE` for all existing `source = 'manual'` rows so upgraded operator-scoped tasks retain sandbox egress immediately.
 - Goal-derived/agent scopes (`source = 'agent'`, created via `add_task_scope`) and auto-discovered scopes (`source = 'auto'`, created via `insert_assets`) remain `approved_by_operator = FALSE` (coverage-only) and **must be re-approved once via the Task Scope UI (`POST /api/tasks/{id}/scope`)** if sandbox egress is required for those hosts.
+
+### Task allow rules and target approval
+
+Enabled task-level domain, literal IP and CIDR allow rules also satisfy the target
+approval gate for that task. Global and task block rules still take precedence,
+including blocks on freshly resolved addresses. A domain allow authorizes the
+name across DNS/CDN address changes; it does not create a persistent target pin.
+Disabling or deleting the rule restores approval checks on the next gate check
+(unless an independent pin or exemption still covers the target).
+
+- `exact_domain` matches only that name; `domain_suffix` includes the apex and subdomains.
+- `fuzzy_domain` without `*` retains its legacy substring match. With `*` it matches
+  the entire canonical domain; `*` spans zero or more characters, including dots.
+  `*.example.com` includes nested subdomains but excludes `example.com` and
+  `example.com.evil.test`. `*.shein.*` matches `us.shein.com` and `m.shein.co.uk`;
+  its trailing wildcard is intentionally unrestricted (it also matches extra suffix labels).
+- URL allow rules remain asset filters, not grants for every path on their host.
+  An IP grant does not implicitly authorize other names resolving to that IP.
+- The sandbox receives typed domain rules (not broadened suffixes) through
+  `scope_domain_rules` / `ARTEX_SCOPE_DOMAIN_RULES`. Its private/metadata address
+  restrictions remain in force. Literal IP/CIDR grants remain explicit.
+- Sandbox scope is captured per run, as before. Start a new run after editing
+  scope/allow rules; the next runner request replaces the egress proxy if the
+  policy changed. Existing connections and already-pending approval requests
+  are not retroactively approved or converted into pins.

@@ -12,8 +12,11 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/internal/domainmatch"
 )
 
 // SandboxRunner is the minimal execution interface the agent package needs from
@@ -49,10 +52,11 @@ func SandboxRequired() bool {
 
 // SandboxRunInfo carries per-task sandbox metadata on context.Context.
 type SandboxRunInfo struct {
-	TaskID       string
-	TaskDir      string // panel host path for /app/data/tasks/<id>
-	ScopeDomains []string
-	ScopeCIDRs   []string
+	TaskID           string
+	TaskDir          string // panel host path for /app/data/tasks/<id>
+	ScopeDomains     []string
+	ScopeCIDRs       []string
+	ScopeDomainRules []domainmatch.Rule
 }
 
 type sandboxCtxKey struct{}
@@ -103,12 +107,13 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		return sandbox.ExecResponse{}, err
 	}
 	req := sandbox.ExecRequest{
-		Argv:         argv,
-		Workdir:      containerWorkdir(info.TaskDir, workingDir),
-		TimeoutMS:    timeoutMS,
-		Env:          sandbox.FilterPanelEnv(env),
-		ScopeDomains: info.ScopeDomains,
-		ScopeCIDRs:   info.ScopeCIDRs,
+		Argv:             argv,
+		Workdir:          containerWorkdir(info.TaskDir, workingDir),
+		TimeoutMS:        timeoutMS,
+		Env:              sandbox.FilterPanelEnv(env),
+		ScopeDomains:     info.ScopeDomains,
+		ScopeCIDRs:       info.ScopeCIDRs,
+		ScopeDomainRules: info.ScopeDomainRules,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err != nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
@@ -193,6 +198,9 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	if err != nil {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
+	if err == nil {
+		pol.DomainRules = info.ScopeDomainRules
+	}
 	return pol
 }
 
@@ -222,7 +230,7 @@ func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDia
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
 		if baseDial != nil {
-			return baseDial(ctx, network, pinnedAddr)
+			return baseDial(intercept.WithResolvedDialTarget(ctx, addr, pinnedIP), network, pinnedAddr)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, pinnedAddr)
