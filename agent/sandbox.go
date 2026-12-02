@@ -91,6 +91,9 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if ex == nil || ex.Mode != sandbox.ModeRequired {
 		return sandbox.ExecResponse{}, errors.New("sandbox executor not in required mode")
 	}
+	if err := ctx.Err(); err != nil {
+		return sandbox.ExecResponse{}, err
+	}
 	info, ok := SandboxRunInfoFromContext(ctx)
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: missing task sandbox context (no local fallback)", sandbox.ErrRunnerUnavailable)
@@ -111,7 +114,9 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeCIDRs:   info.ScopeCIDRs,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
-	if err != nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
+	// A run deadline or task cancellation says nothing about runner health.
+	// Keep this guard even for runner implementations that wrap cancellation.
+	if err != nil && ctx.Err() == nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
 		ex.OnUnavailable(info.TaskID, err)
 	}
 	return resp, err
