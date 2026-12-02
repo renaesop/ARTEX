@@ -238,13 +238,16 @@ func (i *Interceptor) openTargetRequest(ctx context.Context, ref db.TargetScopeR
 	i.mu.RUnlock()
 	// Behind the upstream proxy the proxy chooses the address: the approval is
 	// for the name, and the pin created from this row says so.
-	nameOnly := proxied != nil && proxied()
+	nameOnly := toolName != "sandbox_connection" && proxied != nil && proxied()
 
 	dec := Decision{Action: "ask"}
 	if ask != nil {
 		dec = *ask
 	}
 	dec.Message = targetReason(scope, t, ask, nameOnly)
+	if toolName == "sandbox_connection" {
+		dec.Message += " This connection was blocked immediately. Approval does not resume or replay the script; run a new minimal test after approval. The interrupted execution is not target performance or availability evidence."
+	}
 	audit := auditFor(ctx, dec, input, "pending")
 	audit.MergedAsk = ask != nil
 	target := db.InterceptTarget{

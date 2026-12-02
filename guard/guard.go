@@ -8,6 +8,7 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/hook"
 )
 
@@ -84,6 +86,13 @@ func (g *Guard) Hooks() *hook.Registry { return g.reg }
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	intercept.TouchStatefulHeartbeat(ctx)
 	cmd := toolAuditCommand(ev)
+	evidenceTool := ev.ToolName
+	if inner, _, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input); wrapped {
+		evidenceTool = inner
+	}
+	if err := sandbox.ObservationEvidenceError(ctx, evidenceTool); err != nil {
+		return g.block(ev.ToolName, err.Error(), cmd)
+	}
 	res := g.applyIntercept(ctx, ev, cmd)
 	if g.targetOnly {
 		// Not recorded on a pass: the audit ring is for the gated worker and chat
@@ -164,6 +173,20 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		}
 	}
 	scope, gated := g.gateScope(ctx)
+	// Only Bash is guaranteed to use the required runner here. Stateful/local
+	// tools retain their gate until they have their own controlled runtime path.
+	targetTool, targetInput := ev.ToolName, ev.Input
+	if inner, input, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input); wrapped {
+		targetTool, targetInput = inner, input
+	}
+	if gated && !sandbox.UnrestrictedEgress(ctx) && sandbox.RuntimeObservationEnabled(ctx) && targetTool == "Bash" && g.interceptor != nil {
+		if res := intercept.GateRuntimeToolURLs(ctx, targetTool, targetInput); res.Code != "" {
+			return g.block(ev.ToolName, TargetBlockMessage(res), cmd)
+		}
+	}
+	if sandbox.UnrestrictedEgress(ctx) || (sandbox.RuntimeObservationEnabled(ctx) && targetTool == "Bash") {
+		gated = false
+	}
 	// The hook sees ExecuteExtraTool for every deferred custom tool and every MCP
 	// tool; the inner name is what actually runs. The rules and the persistence
 	// approval must decide on that real call. The wrapper's entry in the tool
@@ -397,6 +420,8 @@ func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	}
 	class := "ok"
 	switch {
+	case bytes.Contains(ev.Result, []byte("[ARTEX PLATFORM CONTROL:")):
+		class = "platform_control"
 	case reBlocked.Match(ev.Result):
 		class = "blocked"
 	case ev.IsError:

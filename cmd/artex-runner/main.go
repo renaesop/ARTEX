@@ -38,6 +38,9 @@ func main() {
 	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
 	hostAuditRoot := envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot)
 	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
+		ApprovalURL:       os.Getenv("ARTEX_APPROVAL_URL"),
+		ApprovalSecret:    token,
+		ControlNet:        os.Getenv("ARTEX_CONTROL_NET"),
 		SocketPath:        sock,
 		WorkerImage:       envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage),
 		ProxyImage:        envOr(sandbox.EnvProxyImage, sandbox.DefaultProxyImage),

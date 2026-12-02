@@ -129,6 +129,7 @@ func (l *EgressLogger) Log(e EgressLogEntry) {
 const egressScopeHint = " (approve target in Task Scope; target-gate approval only clears the tool gate and does not widen worker egress)"
 
 type EgressPolicy struct {
+	Runtime     *RuntimeAuthorizer
 	TaskID      string
 	DomainRules []domainmatch.Rule
 	Domains     []string
@@ -288,6 +289,9 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 
 // DialPinned enforces the policy, pins the resolved IP, and dials directly to that IP.
 func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, protocol string) (net.Conn, netip.Addr, error) {
+	if p.Runtime != nil {
+		return p.runtimeDial(ctx, host, port, protocol)
+	}
 	if port <= 0 || port > 65535 {
 		p.logDecision(host, port, "", protocol, "deny", 0)
 		return nil, netip.Addr{}, fmt.Errorf("egress denied: invalid port %d", port)

@@ -2794,5 +2794,12 @@
   "Start browser": "启动浏览器",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "在视图中点击和输入。在您点击“交还”之前，智能体的浏览器工具会暂停。",
   "Clicking or typing in the view takes control from the agent.": "在视图中点击或输入会从智能体手中接管控制。",
-  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "本任务启用的域名/IP/CIDR Allow 规则可替代目标审批，Block 仍优先。域名（模糊）支持 * 通配符（例如 *.example.com）；不含 * 时保留包含匹配。*.example.com 不包含 example.com。沙箱范围变更在下一次运行时生效。"
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "本任务启用的域名/IP/CIDR Allow 规则可替代目标审批，Block 仍优先。域名（模糊）支持 * 通配符（例如 *.example.com）；不含 * 时保留包含匹配。*.example.com 不包含 example.com。沙箱范围变更在下一次运行时生效。",
+  "Task network access": "任务出网设置",
+  "Changes apply to new connections. Approval never resumes or replays a script; run a new minimal test after approval.": "设置对新连接生效。批准不会恢复或重放脚本；批准后请发起新的最小测试。",
+  "Trusted task: allow all outbound destinations": "信任目标：出网全部放行",
+  "Only this task bypasses target approval and domain/IP/CIDR allow and block rules, including restrictions on private addresses. Other tasks keep their own settings.": "仅此任务跳过目标审批及域名、IP、CIDR 的出网允许与阻止规则，包括私网地址限制。其他任务仍按各自设置执行。",
+  "Current policy: all outbound destinations allowed": "当前策略：出网全部放行",
+  "Current policy: task scope and network controls apply": "当前策略：执行任务范围及出网控制",
+  "Save failed": "保存失败"
 }

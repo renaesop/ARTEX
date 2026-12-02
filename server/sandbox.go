@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -58,6 +59,9 @@ func (s *Server) checkSandboxReady(ctx context.Context) error {
 	h, err := s.sandboxClient.Health(hctx)
 	if err != nil {
 		return fmt.Errorf("cannot start task: sandbox runner unavailable (%w)", err)
+	}
+	if os.Getenv(sandbox.EnvRuntimeApproval) == "1" && h.RuntimeApproval != sandbox.RuntimeApprovalVersion {
+		return fmt.Errorf("%w: runtime approval capability is required", sandbox.ErrRunnerUnavailable)
 	}
 	if !h.OK || !h.Docker {
 		return fmt.Errorf("cannot start task: %w (health ok=%v docker=%v)", sandbox.ErrDockerUnavailable, h.OK, h.Docker)

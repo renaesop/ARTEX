@@ -415,3 +415,29 @@ func resolvePlainUDP4(ctx context.Context, addr string) (*net.UDPAddr, error) {
 	}
 	return nil, &net.AddrError{Err: "no IPv4 address found", Addr: addr}
 }
+
+// CheckConnection decides the proxy's actual destination without opening it.
+// It never waits for a human and never executes or stores a script for replay.
+func (i *Interceptor) CheckConnection(ctx context.Context, scope TargetScope, addr string, ip netip.Addr) TargetResult {
+	t, err := addrTarget("tcp", addr)
+	if err != nil || !ip.IsValid() {
+		return TargetResult{Code: TargetGateUnavailable, Reason: "invalid connection destination"}
+	}
+	if t.Kind == TargetIP && t.Host != ip.Unmap().String() {
+		return TargetResult{Code: TargetGateUnavailable, Reason: "literal destination differs from resolved address"}
+	}
+	input, _ := json.Marshal(map[string]any{"host": t.Host, "port": t.Port, "ip": ip.String()})
+	ctx = WithCall(ctx, "sandbox_connection", input)
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: "sandbox_connection", input: input, fresh: true, resolved: &resolvedDialTarget{target: t, ip: ip.Unmap(), at: time.Now().UTC()}}
+	unpinned, res := c.run([]Target{t})
+	if res.Code != "" || len(unpinned) == 0 || scope.Enabled == nil || !scope.Enabled() {
+		return res
+	}
+	scope.WaitBound = 0
+	res = i.RequestTargets(ctx, scope, "sandbox_connection", input, unpinned, nil)
+	// A concurrent approval is effective only for a new connection/test.
+	if res.Code == "" {
+		res.Code = TargetApprovalPending
+	}
+	return res
+}

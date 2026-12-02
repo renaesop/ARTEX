@@ -5,6 +5,8 @@ export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | 
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface Task {
+  unrestricted_egress?: boolean;
+  target_gate?: boolean;
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;

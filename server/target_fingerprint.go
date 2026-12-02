@@ -120,6 +120,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	reqCtx = intercept.WithTargetScope(reqCtx, t.targetScope(intercept.DefaultTargetWaitBound))
+	reqCtx = s.engine.withTaskSandbox(reqCtx, t.ID)
 	if res := intercept.GateRenderedURL(reqCtx, "target_fingerprint", rawURL); res.Code != "" {
 		return nil, 0, fmt.Errorf("target_fingerprint gated (%s): %s", res.Code, res.Reason)
 	}

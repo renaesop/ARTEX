@@ -33,6 +33,7 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -56,10 +57,11 @@ type Server struct {
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
-	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
-	isolation     IsolationStatus
-	sandboxMode   string
-	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
+	execPriv              ExecPrivilege // identity agent processes run under; zero keeps the server's own
+	isolation             IsolationStatus
+	runtimeApprovalSecret string
+	sandboxMode           string
+	sandboxClient         SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
 
@@ -223,6 +225,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
+	s.runtimeApprovalSecret = strings.TrimSpace(os.Getenv(sandbox.EnvRunnerToken))
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:   s.sandboxMode,
@@ -816,6 +819,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 
+	mux.HandleFunc("POST /api/sandbox/connection-approval", s.sandboxConnectionApproval)
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/ready", s.ready)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -4641,6 +4645,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 				emit(a)
 			})
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
+			gctx = s.engine.withTaskSandbox(gctx, t.ID)
 			s.engine.BeginLLMCall(t.ID)
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)

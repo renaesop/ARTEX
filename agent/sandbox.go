@@ -115,7 +115,26 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeCIDRs:       info.ScopeCIDRs,
 		ScopeDomainRules: info.ScopeDomainRules,
 	}
+	generation, safetyErr := sandbox.BeginObservation(ctx)
+	if safetyErr != nil {
+		return sandbox.ExecResponse{}, fmt.Errorf("platform observation state unavailable: %w", safetyErr)
+	}
+	if sandbox.RuntimeObservationEnabled(ctx) {
+		req.RuntimeApproval = sandbox.RuntimeApprovalVersion
+	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
+	if err == nil && sandbox.RuntimeObservationEnabled(ctx) {
+		if resp.RuntimeApproval != sandbox.RuntimeApprovalVersion {
+			control := &sandbox.ExecutionControl{Code: "EGRESS_OBSERVATION_UNAVAILABLE"}
+			resp = sandbox.ExecResponse{ExitCode: 125, Control: control, Stderr: control.Message()}
+		}
+		if safetyErr := sandbox.FinishObservation(ctx, generation, resp); safetyErr != nil {
+			return sandbox.ExecResponse{}, fmt.Errorf("platform observation state unavailable: %w", safetyErr)
+		}
+	}
+	if err != nil && sandbox.RuntimeObservationEnabled(ctx) {
+		_ = sandbox.FinishObservation(ctx, generation, sandbox.ExecResponse{Control: &sandbox.ExecutionControl{Code: "EGRESS_OBSERVATION_UNAVAILABLE"}})
+	}
 	if err != nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
 		ex.OnUnavailable(info.TaskID, err)
 	}
@@ -156,6 +175,9 @@ func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *a
 }
 
 func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) actool.Result {
+	if resp.Control != nil {
+		return actool.Errorf(resp.Control.Message())
+	}
 	var b strings.Builder
 	if resp.Stdout != "" {
 		b.WriteString(resp.Stdout)
@@ -224,6 +246,12 @@ func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDia
 		if err != nil || port <= 0 || port > 65535 {
 			return nil, fmt.Errorf("sandbox %s blocked invalid port %q", label, portStr)
 		}
+		if sandbox.UnrestrictedEgress(ctx) {
+			if baseDial != nil {
+				return baseDial(ctx, network, addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
 		pinnedIP, err := policy.ResolveAndCheck(ctx, host)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
@@ -245,7 +273,7 @@ type sandboxScopeWebFetchTool struct {
 }
 
 func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	if SandboxRequired() {
+	if SandboxRequired() && !sandbox.UnrestrictedEgress(ctx) {
 		var in struct {
 			URL string `json:"url"`
 		}
@@ -255,7 +283,7 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 		if t.policy == nil {
 			return actool.Errorf("Error: sandbox WebFetch blocked: missing task egress policy"), nil
 		}
-		if err := t.policy.CheckURL(ctx, in.URL); err != nil {
+		if err := t.policy.CheckURL(ctx, in.URL); err != nil && !sandbox.UnrestrictedEgress(ctx) {
 			return actool.Errorf(fmt.Sprintf("Error: sandbox WebFetch blocked: %v", err)), nil
 		}
 	}

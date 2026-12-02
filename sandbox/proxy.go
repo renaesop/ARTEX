@@ -262,31 +262,40 @@ func (p *EgressProxy) ListenAndServe(ctx context.Context, httpAddr, socksAddr st
 		return fmt.Errorf("listen http proxy %s: %w", httpAddr, err)
 	}
 	p.httpLn = hln
+	if socksAddr != "" {
+		sln, err := net.Listen("tcp", socksAddr)
+		if err != nil {
+			hln.Close()
+			return fmt.Errorf("listen socks5 proxy %s: %w", socksAddr, err)
+		}
+		p.socksLn = sln
+	}
+	if p.Policy.Runtime != nil {
+		if err := p.Policy.Runtime.Ready(); err != nil {
+			hln.Close()
+			p.Close()
+			return err
+		}
+	}
 	errCh := make(chan error, 2)
 	go func() {
 		if err := p.httpServer.Serve(hln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
-	if socksAddr != "" {
-		sln, err := net.Listen("tcp", socksAddr)
-		if err != nil {
-			_ = p.Close()
-			return fmt.Errorf("listen socks5 proxy %s: %w", socksAddr, err)
-		}
-		p.socksLn = sln
+	if p.socksLn != nil {
 		go func() {
-			if err := p.ServeSOCKS5(ctx, sln); err != nil {
+			if err := p.ServeSOCKS5(ctx, p.socksLn); err != nil {
 				errCh <- err
 			}
 		}()
 	}
 	select {
 	case <-ctx.Done():
-		_ = p.Close()
+		p.Close()
 		return nil
 	case err := <-errCh:
-		_ = p.Close()
+		p.Close()
 		return err
 	}
 }

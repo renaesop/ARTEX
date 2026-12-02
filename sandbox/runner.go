@@ -84,6 +84,9 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Workers: workers,
 		Version: rs.version,
 	}
+	if cap, ok := rs.backend.(interface{ RuntimeApprovalVersion() int }); ok {
+		resp.RuntimeApproval = cap.RuntimeApprovalVersion()
+	}
 	if !dockerOK {
 		writeRunnerJSON(w, http.StatusConflict, resp)
 		return
@@ -106,6 +109,13 @@ func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	if err := ValidateExecRequest(&req); err != nil {
 		writeRunnerErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.RuntimeApproval != 0 {
+		cap, ok := rs.backend.(interface{ RuntimeApprovalVersion() int })
+		if !ok || cap.RuntimeApprovalVersion() != req.RuntimeApproval {
+			writeRunnerErr(w, http.StatusConflict, "runtime approval capability unavailable")
+			return
+		}
 	}
 	res, err := rs.backend.Exec(r.Context(), taskID, req)
 	if err != nil {

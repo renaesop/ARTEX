@@ -212,7 +212,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts is never resolved.
 	for _, ct := range checked {
-		if ct.Kind != TargetDomain || ex.derived[db.TargetKey(ct.Host, ct.Port)] {
+		if ct.Kind != TargetDomain || (ex.derived[db.TargetKey(ct.Host, ct.Port)] && c.resolved == nil) {
 			continue
 		}
 		c.resolve(ct, c.fresh)
@@ -229,7 +229,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// is name-only for this call, whatever the pin row says: the proxy can be
 	// turned on after a pin was approved. The recording proxy, the global egress
 	// proxy and a custom tool's own proxy all count.
-	nameOnly := (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+	nameOnly := c.resolved == nil && ((proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool)))
 
 	var unpinned []TargetRequest
 	var uses []func()

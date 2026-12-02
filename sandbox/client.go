@@ -103,8 +103,19 @@ func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (Exec
 	if err := ValidateTaskID(taskID); err != nil {
 		return ExecResponse{}, err
 	}
+	if req.RuntimeApproval != 0 {
+		hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		h, err := c.Health(hctx)
+		cancel()
+		if err != nil || h.RuntimeApproval != req.RuntimeApproval {
+			return ExecResponse{}, fmt.Errorf("%w: runtime target approval is required", ErrRunnerUnavailable)
+		}
+	}
 	var out ExecResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/exec", req, &out)
+	if err == nil && req.RuntimeApproval != 0 && out.RuntimeApproval != req.RuntimeApproval {
+		return controlledResponse(&ExecutionControl{Code: "EGRESS_OBSERVATION_UNAVAILABLE"}), nil
+	}
 	return out, err
 }
 

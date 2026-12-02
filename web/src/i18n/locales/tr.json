@@ -2794,5 +2794,12 @@
   "Start browser": "Tarayıcıyı başlat",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Görünümde tıklayın ve yazın. Geri ver'e basana kadar ajanın tarayıcı araçları duraklatılır.",
   "Clicking or typing in the view takes control from the agent.": "Görünümde tıklamak veya yazmak kontrolü ajandan alır.",
-  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "Etkin etki alanı/IP/CIDR İzin Ver kuralları bu görev için hedef onayının yerini alır; Engelle kuralları önceliklidir. Etki alanı (bulanık), * joker karakterini destekler (örneğin *.example.com); * olmadan alt dize eşleşmesi korunur. *.example.com, example.com alanını kapsamaz. Sandbox kapsam değişiklikleri sonraki çalıştırmada uygulanır."
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "Etkin etki alanı/IP/CIDR İzin Ver kuralları bu görev için hedef onayının yerini alır; Engelle kuralları önceliklidir. Etki alanı (bulanık), * joker karakterini destekler (örneğin *.example.com); * olmadan alt dize eşleşmesi korunur. *.example.com, example.com alanını kapsamaz. Sandbox kapsam değişiklikleri sonraki çalıştırmada uygulanır.",
+  "Task network access": "Task network access",
+  "Changes apply to new connections. Approval never resumes or replays a script; run a new minimal test after approval.": "Changes apply to new connections. Approval never resumes or replays a script; run a new minimal test after approval.",
+  "Trusted task: allow all outbound destinations": "Trusted task: allow all outbound destinations",
+  "Only this task bypasses target approval and domain/IP/CIDR allow and block rules, including restrictions on private addresses. Other tasks keep their own settings.": "Only this task bypasses target approval and domain/IP/CIDR allow and block rules, including restrictions on private addresses. Other tasks keep their own settings.",
+  "Current policy: all outbound destinations allowed": "Current policy: all outbound destinations allowed",
+  "Current policy: task scope and network controls apply": "Current policy: task scope and network controls apply",
+  "Save failed": "Kaydetme başarısız"
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -209,12 +210,20 @@ func (e *Engine) killSandboxTask(taskID string) {
 }
 
 func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Context {
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok {
+			ctx = sandbox.WithUnrestrictedEgress(ctx, t.unrestrictedEgress.Load)
+		}
+	}
 	if e.sandboxMode != sandbox.ModeRequired {
 		return ctx
 	}
 	var pg *db.DB
 	if e.m != nil {
 		pg = e.m.pg
+	}
+	if os.Getenv(sandbox.EnvRuntimeApproval) == "1" {
+		ctx = sandbox.WithRuntimeObservation(ctx, filepath.Join(e.sandboxDataDir, "runtime-observations", taskID+".json"))
 	}
 	return agent.WithSandboxRunInfo(ctx, taskSandboxRunInfo(pg, e.sandboxDataDir, taskID))
 }

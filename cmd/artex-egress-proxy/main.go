@@ -46,6 +46,15 @@ func main() {
 			log.Fatalf("[egress-proxy] invalid domain rules: %v", err)
 		}
 	}
+	if os.Getenv("ARTEX_APPROVAL_URL") != "" {
+		approval, err := sandbox.NewRuntimeAuthorizer(os.Getenv("ARTEX_APPROVAL_URL"), os.Getenv("ARTEX_APPROVAL_TOKEN"), taskID, os.Getenv("ARTEX_APPROVAL_JOURNAL"))
+		if err != nil {
+			log.Fatalf("[egress-proxy] runtime approval init failed: %v", err)
+		}
+		approval.Fatal = func(err error) { log.Fatalf("[egress-proxy] runtime observation failed: %v", err) }
+		defer approval.Close()
+		policy.Runtime = approval
+	}
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -162,6 +163,13 @@ func sandboxCheckBrowserInput(ctx context.Context, toolName string, raw json.Raw
 	policy.DomainRules = info.ScopeDomainRules
 	urls := extractBrowserInputURLs(toolName, raw)
 	for _, u := range urls {
+		if sandbox.UnrestrictedEgress(ctx) {
+			parsed, err := url.Parse(u)
+			if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "ws" && parsed.Scheme != "wss") {
+				return fmt.Errorf("invalid browser network URL")
+			}
+			continue
+		}
 		if err := policy.CheckURL(ctx, u); err != nil {
 			return err
 		}

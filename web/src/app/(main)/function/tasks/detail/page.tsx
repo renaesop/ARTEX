@@ -541,7 +541,7 @@ function TaskDetailInner() {
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
-          <InterceptTab taskId={id} />
+          <InterceptTab taskId={id} task={task} onUpdated={load} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
           <ReportTab taskId={id} />

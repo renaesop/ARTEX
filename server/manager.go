@@ -79,8 +79,9 @@ type Task struct {
 	llmMu                sync.RWMutex
 	// targetGate is the task's opt-in to the approval gate for asset targets.
 	// Atomic: it is switched through the API while tool calls read it.
-	targetGate  atomic.Bool
-	interceptor *intercept.Interceptor // owner of the target gate, handed to the scope
+	targetGate         atomic.Bool
+	unrestrictedEgress atomic.Bool
+	interceptor        *intercept.Interceptor // owner of the target gate, handed to the scope
 
 	assessmentIdentity config.AssessmentIdentity // assigned by the manager before publishing the task
 
@@ -1043,6 +1044,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		interceptor: ic,
 	}
 	t.targetGate.Store(pt.TargetGate)
+	t.unrestrictedEgress.Store(pt.UnrestrictedEgress)
 	return t
 }
 
@@ -1058,7 +1060,7 @@ func (m *Manager) taskFromPG(pt *pgdb.Task) *Task {
 // API takes effect on the next tool call.
 func (t *Task) targetScope(wait time.Duration) intercept.TargetScope {
 	return intercept.TargetScope{
-		TaskID: t.ID, Enabled: t.targetGate.Load, WaitBound: wait, Interceptor: t.interceptor,
+		TaskID: t.ID, Enabled: func() bool { return t.targetGate.Load() && !t.unrestrictedEgress.Load() }, WaitBound: wait, Interceptor: t.interceptor,
 		AssessmentIdentity: t.assessmentIdentity,
 	}
 }
@@ -1117,6 +1119,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	// planning round (edge or heartbeat) already respects the new value.
 	task.PlanQuietMode = updated.PlanQuietMode
 	task.targetGate.Store(updated.TargetGate)
+	task.unrestrictedEgress.Store(updated.UnrestrictedEgress)
 	return task, nil
 }
 

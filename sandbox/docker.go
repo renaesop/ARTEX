@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,9 @@ import (
 
 // DockerConfig configures the DockerBackend for artex-runner.
 type DockerConfig struct {
+	ApprovalURL       string
+	ApprovalSecret    string
+	ControlNet        string
 	SocketPath        string // default /var/run/docker.sock
 	WorkerImage       string // default artex-worker:local
 	ProxyImage        string // default artex-egress-proxy:local
@@ -37,11 +41,12 @@ type DockerConfig struct {
 }
 
 type taskContainers struct {
-	taskID    string
-	workerID  string
-	proxyID   string
-	netName   string
-	scopeHash string
+	runtimeJournal string
+	taskID         string
+	workerID       string
+	proxyID        string
+	netName        string
+	scopeHash      string
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -469,10 +474,20 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs, scopeRules...)
+	if b.RuntimeApprovalVersion() != 0 {
+		sh += "|" + b.cfg.ApprovalURL + "|" + b.cfg.ControlNet + "|" + b.cfg.ProxyImage
+	}
 	rulesJSON, _ := json.Marshal(scopeRules)
 
 	if tc.scopeHash == sh {
-		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
+		var proxyOK bool
+		if b.RuntimeApprovalVersion() != 0 {
+			// Recreate a stopped proxy with a fresh journal generation. Starting
+			// the same container would reuse a stale readiness receipt.
+			proxyOK = tc.proxyID != "" && b.runtimeProxyRunning(tc.proxyID)
+		} else {
+			proxyOK = tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
+		}
 		if !proxyOK && tc.proxyID != "" {
 			b.removeContainer(ctx, tc.proxyID)
 			tc.proxyID = ""
@@ -513,6 +528,12 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	// Recreate proxy if missing or scope changed.
 	if tc.proxyID == "" || tc.scopeHash != sh {
 		b.removeContainer(ctx, proxyName)
+		var runtimeEnv []string
+		if b.RuntimeApprovalVersion() != 0 {
+			name := fmt.Sprintf("runtime-%x.jsonl", randomRuntimeID())
+			tc.runtimeJournal = filepath.Join(b.localAuditDir(taskID), name)
+			runtimeEnv = []string{"ARTEX_APPROVAL_URL=" + b.cfg.ApprovalURL, "ARTEX_APPROVAL_TOKEN=" + TaskApprovalToken(b.cfg.ApprovalSecret, taskID), "ARTEX_APPROVAL_JOURNAL=/audit/" + name}
+		}
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
 			"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
@@ -541,6 +562,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
 			},
 		}
+		proxySpec["Env"] = append(proxySpec["Env"].([]string), runtimeEnv...)
 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
 		if err != nil {
 			return nil, err
@@ -548,6 +570,12 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
 			b.removeContainer(ctx, pid)
 			return nil, err
+		}
+		if b.RuntimeApprovalVersion() != 0 {
+			if err := b.connectNetwork(ctx, b.cfg.ControlNet, pid); err != nil {
+				b.removeContainer(ctx, pid)
+				return nil, err
+			}
 		}
 		if err := b.startContainer(ctx, pid); err != nil {
 			b.removeContainer(ctx, pid)
@@ -619,10 +647,37 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
+	if req.RuntimeApproval != 0 && b.RuntimeApprovalVersion() != req.RuntimeApproval {
+		return ExecResponse{}, fmt.Errorf("%w: runtime approval capability unavailable", ErrRunnerUnavailable)
+	}
 	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.ScopeDomainRules...)
 	if err != nil {
 		return ExecResponse{}, err
 	}
+	run := func(c context.Context) (ExecResponse, error) { return b.execWorker(c, tc, req, start) }
+	if b.RuntimeApprovalVersion() == 0 {
+		return run(ctx)
+	}
+	tc.cleanupMu.Lock()
+	journal, proxyID, workerID := tc.runtimeJournal, tc.proxyID, tc.workerID
+	tc.cleanupMu.Unlock()
+	res, err := observeRuntime(ctx, journal, run)
+	if !b.runtimeProxyRunning(proxyID) && res.Control == nil {
+		res = controlledResponse(&ExecutionControl{Code: "EGRESS_OBSERVATION_UNAVAILABLE"})
+		err = nil
+	}
+	if res.Control != nil {
+		// A script may swallow the proxy error and exit before the watcher ticks.
+		// Stop its entire captured worker anyway, including background descendants.
+		if stopErr := b.removeExecWorker(ctx, tc, workerID); stopErr != nil {
+			return ExecResponse{}, fmt.Errorf("%w: cannot stop interrupted worker: %v", ErrRunnerUnavailable, stopErr)
+		}
+	}
+	return res, err
+}
+
+func (b *DockerBackend) execWorker(ctx context.Context, tc *taskContainers, req ExecRequest, start time.Time) (ExecResponse, error) {
+	taskID := tc.taskID
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID
 	tc.cleanupMu.Unlock()
@@ -956,4 +1011,29 @@ func demuxDockerStream(r io.Reader, maxBytes int) (stdout, stderr string, trunca
 		}
 	}
 	return outBuf.String(), errBuf.String(), truncated, nil
+}
+
+func randomRuntimeID() []byte {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		panic(err)
+	}
+	return id[:]
+}
+func (b *DockerBackend) RuntimeApprovalVersion() int {
+	if b.cfg.ApprovalURL != "" && b.cfg.ApprovalSecret != "" && b.cfg.ControlNet != "" {
+		return RuntimeApprovalVersion
+	}
+	return 0
+}
+func (b *DockerBackend) runtimeProxyRunning(id string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		return false
+	}
+	defer r.Body.Close()
+	var v struct{ State struct{ Running bool } }
+	return r.StatusCode == 200 && json.NewDecoder(r.Body).Decode(&v) == nil && v.State.Running
 }

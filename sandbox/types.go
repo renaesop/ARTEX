@@ -64,6 +64,7 @@ var (
 
 // ExecRequest is the request body for POST /v1/tasks/{id}/exec.
 type ExecRequest struct {
+	RuntimeApproval  int                `json:"runtime_approval,omitempty"`
 	Argv             []string           `json:"argv"`
 	Workdir          string             `json:"workdir,omitempty"`
 	TimeoutMS        int                `json:"timeout_ms,omitempty"`
@@ -75,12 +76,15 @@ type ExecRequest struct {
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.
 type ExecResponse struct {
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	Truncated  bool   `json:"truncated"`
-	TimedOut   bool   `json:"timed_out"`
-	DurationMS int64  `json:"duration_ms"`
+	RuntimeApproval int               `json:"runtime_approval,omitempty"`
+	Control         *ExecutionControl `json:"control,omitempty"`
+	ObservedTargets []string          `json:"observed_targets,omitempty"`
+	ExitCode        int               `json:"exit_code"`
+	Stdout          string            `json:"stdout"`
+	Stderr          string            `json:"stderr"`
+	Truncated       bool              `json:"truncated"`
+	TimedOut        bool              `json:"timed_out"`
+	DurationMS      int64             `json:"duration_ms"`
 }
 
 // KillResponse is the response body for POST /v1/tasks/{id}/kill.
@@ -95,10 +99,11 @@ type DeleteResponse struct {
 
 // HealthResponse is the response body for GET /v1/health.
 type HealthResponse struct {
-	OK      bool   `json:"ok"`
-	Docker  bool   `json:"docker"`
-	Workers int    `json:"workers"`
-	Version string `json:"version"`
+	RuntimeApproval int    `json:"runtime_approval,omitempty"`
+	OK              bool   `json:"ok"`
+	Docker          bool   `json:"docker"`
+	Workers         int    `json:"workers"`
+	Version         string `json:"version"`
 }
 
 // PanelConfig holds panel-side sandbox configuration parsed from env.

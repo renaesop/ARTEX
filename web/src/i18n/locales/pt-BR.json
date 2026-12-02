@@ -2794,5 +2794,12 @@
   "Start browser": "Start browser",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Click and type in the view. Agent browser tools are paused until you press Hand back.",
   "Clicking or typing in the view takes control from the agent.": "Clicking or typing in the view takes control from the agent.",
-  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "As regras Permitir de domínio/IP/CIDR ativadas substituem a aprovação do alvo nesta tarefa; Bloquear continua tendo prioridade. Domínio (difuso) aceita curingas * (por exemplo, *.example.com); sem *, mantém a correspondência por trecho. *.example.com não inclui example.com. Alterações no escopo do sandbox entram em vigor na próxima execução."
+  "Enabled domain/IP/CIDR Allow rules replace target approval for this task; Block still wins. Domain (fuzzy) supports * wildcards (for example *.example.com); without *, it keeps substring matching. *.example.com excludes example.com. Sandbox scope changes apply on the next run.": "As regras Permitir de domínio/IP/CIDR ativadas substituem a aprovação do alvo nesta tarefa; Bloquear continua tendo prioridade. Domínio (difuso) aceita curingas * (por exemplo, *.example.com); sem *, mantém a correspondência por trecho. *.example.com não inclui example.com. Alterações no escopo do sandbox entram em vigor na próxima execução.",
+  "Task network access": "Task network access",
+  "Changes apply to new connections. Approval never resumes or replays a script; run a new minimal test after approval.": "Changes apply to new connections. Approval never resumes or replays a script; run a new minimal test after approval.",
+  "Trusted task: allow all outbound destinations": "Trusted task: allow all outbound destinations",
+  "Only this task bypasses target approval and domain/IP/CIDR allow and block rules, including restrictions on private addresses. Other tasks keep their own settings.": "Only this task bypasses target approval and domain/IP/CIDR allow and block rules, including restrictions on private addresses. Other tasks keep their own settings.",
+  "Current policy: all outbound destinations allowed": "Current policy: all outbound destinations allowed",
+  "Current policy: task scope and network controls apply": "Current policy: task scope and network controls apply",
+  "Save failed": "Falha ao salvar"
 }

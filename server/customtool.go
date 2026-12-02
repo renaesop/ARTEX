@@ -526,8 +526,14 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	cmd := renderTemplate(spec.Command, params, shellQuote)
 	// The hook saw the parameters, not the command they render: the target gate
 	// reads the rendered command here, also without the quoting of the parameters.
-	if res := intercept.GateRenderedCommand(ctx, key, cmd, renderTemplate(spec.Command, params, identity)); res.Code != "" {
-		return actool.Errorf(guard.TargetBlockMessage(res)), nil
+	if agent.SandboxRequired() && sandbox.RuntimeObservationEnabled(ctx) {
+		if res := intercept.GateRuntimeCommandURLs(ctx, key, cmd, renderTemplate(spec.Command, params, identity)); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
+		}
+	} else {
+		if res := intercept.GateRenderedCommand(ctx, key, cmd, renderTemplate(spec.Command, params, identity)); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
+		}
 	}
 	if err := intercept.CheckStatefulTool(ctx, key, nil, cmd, ""); err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -584,8 +590,14 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	// read only the call's parameters. The target gate reads the script here, as
 	// the command tool's rendered command is read, and refuses a target the task
 	// has not approved before any of the script runs.
-	if res := intercept.GateRenderedCommand(ctx, key, spec.Code); res.Code != "" {
-		return actool.Errorf(guard.TargetBlockMessage(res)), nil
+	if agent.SandboxRequired() && sandbox.RuntimeObservationEnabled(ctx) {
+		if res := intercept.GateRuntimeCommandURLs(ctx, key, spec.Code); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
+		}
+	} else {
+		if res := intercept.GateRenderedCommand(ctx, key, spec.Code); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
+		}
 	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
@@ -704,7 +716,7 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// and to every connection (see sandboxHTTPTransport); a refusal is final,
 	// there is no direct fallback.
 	var sbPolicy *sandbox.EgressPolicy
-	if agent.SandboxRequired() {
+	if agent.SandboxRequired() && !sandbox.UnrestrictedEgress(ctx) {
 		sbPolicy = agent.SandboxEgressPolicy(ctx)
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
 			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
@@ -782,8 +794,10 @@ func assessmentRedirectCheck(check func(*http.Request, []*http.Request) error) f
 // does not allow, before check runs: the call fails instead of following it.
 func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if err := policy.CheckURL(req.Context(), req.URL.String()); err != nil {
-			return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
+		if !sandbox.UnrestrictedEgress(req.Context()) {
+			if err := policy.CheckURL(req.Context(), req.URL.String()); err != nil {
+				return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
+			}
 		}
 		return check(req, via)
 	}
