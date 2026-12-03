@@ -1,0 +1,290 @@
+diff --git a/server/shein_retest_network.go b/server/shein_retest_network.go
+new file mode 100644
+--- /dev/null
++++ b/server/shein_retest_network.go
+@@ -0,0 +1,101 @@
++package server
++
++// Deployment-only policy requested by the operator; not part of the upstream fix.
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/Autumn-27/artex/agent"
++	"github.com/Autumn-27/artex/db"
++	"github.com/Autumn-27/artex/intercept"
++	"github.com/Autumn-27/artex/sandbox"
++)
++
++const sheinRetestNetworkEnv = "ARTEX_SHEIN_RETEST_UNRESTRICTED"
++
++func (s *Server) sheinRetestSandboxAllowed(ctx context.Context, taskID string) (bool, error) {
++	if os.Getenv(sheinRetestNetworkEnv) != "1" || !strings.HasPrefix(taskID, "retest-") {
++		return false, nil
++	}
++	raw := strings.TrimPrefix(taskID, "retest-")
++	id, err := strconv.ParseInt(raw, 10, 64)
++	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
++		return false, nil
++	}
++	if s.m == nil || s.m.pg == nil {
++		return false, fmt.Errorf("retest store unavailable")
++	}
++	c, err := s.m.pg.GetConversation(id)
++	if err != nil || c == nil {
++		return false, err
++	}
++	if c.AgentKey != db.FindingRetestAgentKey {
++		return false, nil
++	}
++	r, err := s.m.pg.FindingRetestForConversation(ctx, id)
++	return r != nil && err == nil, err
++}
++
++func (s *Server) conversationNetworkContext(ctx context.Context, c *db.Conversation) (context.Context, func(), error) {
++	cleanup := func() {}
++	gate := c.TargetGate
++	if c.AgentKey == db.FindingRetestAgentKey && os.Getenv(sheinRetestNetworkEnv) == "1" {
++		taskID := "retest-" + strconv.FormatInt(c.ID, 10)
++		allowed, err := s.sheinRetestSandboxAllowed(ctx, taskID)
++		if err != nil {
++			return nil, cleanup, err
++		}
++		if allowed {
++			gate = false
++			ctx = sandbox.WithUnrestrictedEgress(ctx, func() bool { return true })
++			if s.sandboxMode == sandbox.ModeRequired {
++				if os.Getenv(sandbox.EnvRuntimeApproval) != "1" {
++					return nil, cleanup, fmt.Errorf("retest requires runtime approval support")
++				}
++				info := agent.SandboxRunInfo{TaskID: taskID, TaskDir: filepath.Join(s.m.dir, "tasks", taskID),
++					Unrestricted: func(context.Context) (bool, error) { return true, nil },
++					DeclareNetwork: func(context.Context, string, string) (string, string, error) {
++						return "in_scope", "Retest networking is allowed by the operator", nil
++					},
++				}
++				rows, err := s.m.pg.QueryContext(ctx, `SELECT key FROM tools WHERE kind IN ('command','script') AND NOT system`)
++				if err != nil {
++					return nil, cleanup, err
++				}
++				for rows.Next() {
++					var key string
++					if err = rows.Scan(&key); err != nil {
++						rows.Close()
++						return nil, cleanup, err
++					}
++					info.ScriptTools = append(info.ScriptTools, key)
++				}
++				err = rows.Err()
++				rows.Close()
++				if err != nil {
++					return nil, cleanup, err
++				}
++				ctx = agent.WithSandboxRunInfo(ctx, info)
++				ctx = sandbox.WithRuntimeObservation(ctx, filepath.Join(s.m.dir, "runtime-observations", "v2", taskID, "retest.json"))
++				cleanup = func() {
++					if s.sandboxClient == nil {
++						return
++					}
++					stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++					defer cancel()
++					if _, err := s.sandboxClient.Delete(stop, taskID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
++						log.Printf("[retest] sandbox cleanup %s: %v", taskID, err)
++					}
++				}
++			}
++		}
++	}
++	return intercept.WithTargetScope(ctx, intercept.TargetScope{ConversationID: c.ID, Enabled: func() bool { return gate }, WaitBound: intercept.DefaultTargetWaitBound, Interceptor: s.m.interceptor}), cleanup, nil
++}
+diff --git a/server/shein_retest_network_test.go b/server/shein_retest_network_test.go
+new file mode 100644
+--- /dev/null
++++ b/server/shein_retest_network_test.go
+@@ -0,0 +1,179 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"github.com/Autumn-27/norma/llm"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"sync/atomic"
++	"testing"
++
++	"github.com/Autumn-27/artex/agent"
++	"github.com/Autumn-27/artex/intercept"
++	"github.com/Autumn-27/artex/sandbox"
++)
++
++func TestSheinRetestNetworkIsConversationScoped(t *testing.T) {
++	t.Setenv(sheinRetestNetworkEnv, "1")
++	t.Setenv(sandbox.EnvRuntimeApproval, "1")
++	s, fid := newRetestServer(t)
++	_, c, _, err := s.m.pg.CreateFindingRetest(context.Background(), fid, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	c.TargetGate = true
++	s.sandboxMode = sandbox.ModeRequired
++	stub := &stubSandboxClient{execResp: sandbox.ExecResponse{RuntimeApproval: sandbox.RuntimeApprovalVersion}}
++	s.sandboxClient = stub
++	prev := agent.CurrentSandboxExecutor()
++	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
++	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: stub})
++	ctx, cleanup, err := s.conversationNetworkContext(intercept.WithConvID(context.Background(), c.ID), c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if scope, ok := intercept.TargetScopeFromContext(ctx); !ok || scope.Enabled() || !sandbox.UnrestrictedEgress(ctx) {
++		t.Fatal("retest networking still gated")
++	}
++	info, err := agent.CurrentSandboxRunInfo(ctx)
++	if err != nil || info.TaskID != "retest-"+strconv.FormatInt(c.ID, 10) || info.TaskDir != filepath.Join(s.m.dir, "tasks", info.TaskID) {
++		t.Fatalf("wrong sandbox: %+v %v", info, err)
++	}
++	if _, err = agent.ExecInSandbox(ctx, []string{"true"}, info.TaskDir, 1000, nil); err != nil {
++		t.Fatal(err)
++	}
++	if len(stub.execs) != 1 || stub.execs[0].RuntimeApproval != sandbox.RuntimeApprovalVersion {
++		t.Fatal("retest command lost runtime approval protocol")
++	}
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "retest-network-ok") }))
++	defer target.Close()
++	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) }))
++	defer redirect.Close()
++	policy := agent.SandboxEgressPolicy(ctx)
++	client := &http.Client{Transport: &http.Transport{DialContext: agent.SandboxScopeDialContext("WebFetch", policy, intercept.PinnedDialer("WebFetch", true))}, CheckRedirect: intercept.RedirectCheck("WebFetch")}
++	defer client.CloseIdleConnections()
++	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redirect.URL, nil)
++	resp, err := client.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, _ := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if string(body) != "retest-network-ok" {
++		t.Fatalf("body=%q", body)
++	}
++	cleanup()
++	if len(stub.deletes) != 1 || stub.deletes[0] != info.TaskID {
++		t.Fatal("retest sandbox not cleaned up")
++	}
++	ordinary, err := s.m.pg.CreateConversationGated("assistant", "normal conversation", nil, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, ordinary.ID) })
++	normal, done, err := s.conversationNetworkContext(context.Background(), ordinary)
++	defer done()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if scope, ok := intercept.TargetScopeFromContext(normal); !ok || !scope.Enabled() || sandbox.UnrestrictedEgress(normal) {
++		t.Fatal("retest trust leaked to ordinary conversation")
++	}
++	if _, ok := agent.SandboxRunInfoFromContext(normal); ok {
++		t.Fatal("ordinary conversation inherited retest sandbox")
++	}
++	t.Setenv(sheinRetestNetworkEnv, "0")
++	disabled, done, err := s.conversationNetworkContext(context.Background(), c)
++	defer done()
++	if err != nil || sandbox.UnrestrictedEgress(disabled) {
++		t.Fatalf("disabled override still applied: %v", err)
++	}
++}
++
++func TestSheinRetestConnectionApprovalRequiresScopedToken(t *testing.T) {
++	t.Setenv(sheinRetestNetworkEnv, "1")
++	t.Setenv(sandbox.EnvRuntimeApproval, "1")
++	s, fid := newRetestServer(t)
++	s.runtimeApprovalSecret = "retest-test-secret"
++	_, c, _, err := s.m.pg.CreateFindingRetest(context.Background(), fid, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	id := "retest-" + strconv.FormatInt(c.ID, 10)
++	invoke := func(taskID, token, ip string) (int, sandbox.ConnectionDecision) {
++		raw, _ := json.Marshal(sandbox.ConnectionRequest{TaskID: taskID, Host: ip, IP: ip, Port: 443, Protocol: "https-connect"})
++		req := httptest.NewRequest(http.MethodPost, sandbox.RuntimeApprovalPath, bytes.NewReader(raw))
++		req.Header.Set("Authorization", "Bearer "+token)
++		rec := httptest.NewRecorder()
++		s.sandboxConnectionApproval(rec, req)
++		var d sandbox.ConnectionDecision
++		json.Unmarshal(rec.Body.Bytes(), &d)
++		return rec.Code, d
++	}
++	token := sandbox.TaskApprovalToken(s.runtimeApprovalSecret, id)
++	for _, ip := range []string{"203.0.113.9", "10.0.0.7", "169.254.169.254", "127.0.0.1", "::1"} {
++		code, d := invoke(id, token, ip)
++		if code != 200 || !d.Allowed {
++			t.Fatalf("retest %s denied: %d %+v", ip, code, d)
++		}
++	}
++	if code, _ := invoke(id, "wrong-token", "203.0.113.9"); code != 401 {
++		t.Fatal("unauthenticated override accepted")
++	}
++	other := "retest-999999999"
++	if code, d := invoke(other, sandbox.TaskApprovalToken(s.runtimeApprovalSecret, other), "203.0.113.9"); code != 200 || d.Allowed {
++		t.Fatal("unknown retest allowed")
++	}
++	t.Setenv(sheinRetestNetworkEnv, "0")
++	if code, d := invoke(id, token, "203.0.113.9"); code != 200 || d.Allowed {
++		t.Fatal("disabled deployment override allowed networking")
++	}
++}
++
++func TestSheinRetestConversationCompletesInSandboxWorkspace(t *testing.T) {
++	t.Setenv(sheinRetestNetworkEnv, "1")
++	t.Setenv(sandbox.EnvRuntimeApproval, "1")
++	s, fid := newRetestServer(t)
++	s.sandboxMode = sandbox.ModeRequired
++	stub := &stubSandboxClient{}
++	s.sandboxClient = stub
++	prev := agent.CurrentSandboxExecutor()
++	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
++	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: stub})
++	var calls atomic.Int32
++	setRetestProvider(s, retestProvider{complete: func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
++		info, ok := agent.SandboxRunInfoFromContext(ctx)
++		if !ok || info.TaskDir != filepath.Join(s.m.dir, "tasks", info.TaskID) {
++			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("missing retest workspace")
++		}
++		if stat, err := os.Stat(info.TaskDir); err != nil || !stat.IsDir() {
++			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("workspace unavailable: %v", err)
++		}
++		if calls.Add(1) == 1 {
++			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
++				Type: llm.BlockToolUse, ID: "result", Name: "record_finding_retest_result",
++				Input: json.RawMessage(`{"verdict":"inconclusive","summary":"isolated regression test","evidence":"No external target was contacted by this regression test."}`),
++			}}}, "tool_use", llm.Usage{}, nil
++		}
++		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}, "end_turn", llm.Usage{}, nil
++	}})
++	w := retestRequest(s.startFindingRetest, "POST", fid, "{}")
++	if w.Code != http.StatusAccepted {
++		t.Fatalf("start: %d %s", w.Code, w.Body)
++	}
++	waitRetestIdle(t, s)
++	rows, err := s.m.pg.ListFindingRetests(fid)
++	if err != nil || len(rows) != 1 || rows[0].Status != "completed" || rows[0].Verdict != "inconclusive" {
++		t.Fatalf("history=%+v err=%v", rows, err)
++	}
++	if calls.Load() != 2 {
++		t.Fatalf("provider calls: %d", calls.Load())
++	}
++}

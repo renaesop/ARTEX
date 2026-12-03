@@ -1,0 +1,7 @@
+{
+  "deployment": "retest-session-20261203.1",
+  "files": {
+    "server/shein_retest_network.go": "035d783f0efc4ce130da65d5f1fbfdab13cb7e442dd3e3d1caec19ee72d15fe8",
+    "server/shein_retest_network_test.go": "aca886cf1d54a24ae28cefee3b14e56393a8375b3d148e6a93d402ed2da8b84a"
+  }
+}
