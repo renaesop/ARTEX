@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -184,6 +185,21 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
 	if !sessionDirInside(c.workDir, sessionWorkDir) {
 		return "", fmt.Errorf("invalid session id %q", sessionID)
+	}
+	// Sandboxed retests share the runner's task workspace with file tools. Bind
+	// this exception to the retester, conversation, and exact task directory;
+	// ordinary conversations keep the sessions/ boundary above.
+	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.HasPrefix(info.TaskID, "retest-") {
+		raw, isConversation := strings.CutPrefix(sessionID, "conv-")
+		id, err := strconv.ParseInt(raw, 10, 64)
+		taskID := "retest-" + raw
+		taskDir := filepath.Join(c.workDir, "tasks", taskID)
+		if agentKey != db.FindingRetestAgentKey || !isConversation ||
+			err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw ||
+			info.TaskID != taskID || info.TaskDir != taskDir {
+			return "", fmt.Errorf("invalid retest workspace for session %q", sessionID)
+		}
+		sessionWorkDir = taskDir
 	}
 	// A run directory like the task ones, created the same way (makeRunDir).
 	makeRunDir(c.workDir, sessionWorkDir)
