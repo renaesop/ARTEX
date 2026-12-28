@@ -15,7 +15,7 @@ import (
 
 const maxBatchControlIDs = 100
 
-var errLocalPauseIncomplete = errors.New("local pause is incomplete; retry pause before resuming")
+var errLocalPauseIncomplete = errors.New("pause is incomplete; retry pause before resuming")
 
 type taskControlResult struct {
 	ID     string `json:"id"`
@@ -177,6 +177,7 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
+		t.sandboxParkPending = false
 		cleanupErr := s.engine.pause(t.ID, pauseCause)
 		if cleanupErr != nil {
 			t.localPauseIncomplete = true
@@ -193,7 +194,7 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 			// no pause state to persist; clearing the record is what
 			// unblocks Resume.
 			if cleanupErr != nil {
-				return out, fmt.Errorf("retry pause to finish local process cleanup: %w", cleanupErr)
+				return out, fmt.Errorf("retry pause to finish process cleanup: %w", cleanupErr)
 			}
 			t.localPauseIncomplete = false
 			out.Status = lifecycle.Status
@@ -220,7 +221,7 @@ func (s *Server) applyTaskControlWithCauseCheck(t *Task, action string, pauseCau
 		s.clearPausedSandboxSeen(t.ID)
 		out.Paused, out.Status = true, "paused"
 		if cleanupErr != nil {
-			return out, fmt.Errorf("task paused; retry pause to finish local process cleanup: %w", cleanupErr)
+			return out, fmt.Errorf("task paused; retry pause to finish process cleanup: %w", cleanupErr)
 		}
 		t.localPauseIncomplete = false
 		go s.reconcileConcurrency()

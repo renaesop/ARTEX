@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -65,25 +66,85 @@ func LogSandboxOffBanner() {
 	log.Print("[sandbox] " + bar)
 }
 
-// checkSandboxReady verifies artex-runner is reachable and connected to Docker
-// before starting a task in ARTEX_SANDBOX=required mode.
-func (s *Server) checkSandboxReady(ctx context.Context) error {
-	if s.sandboxMode != sandbox.ModeRequired {
-		return nil
+// A single health response governs both standard and heavy starts in one
+// scheduling pass. A legacy runner can accept only standard tasks.
+type sandboxReadiness struct {
+	required bool
+	health   sandbox.HealthResponse
+	err      error
+}
+
+func probeSandbox(ctx context.Context, mode string, client SandboxClient) sandboxReadiness {
+	if mode != sandbox.ModeRequired {
+		return sandboxReadiness{}
 	}
-	if s.sandboxClient == nil {
-		return fmt.Errorf("%w: ARTEX_SANDBOX=required but no runner client is configured (set ARTEX_RUNNER_URL and ARTEX_RUNNER_TOKEN)", sandbox.ErrRunnerUnavailable)
+	r := sandboxReadiness{required: true}
+	if client == nil {
+		r.err = fmt.Errorf("%w: ARTEX_SANDBOX=required but no runner client is configured (set ARTEX_RUNNER_URL and ARTEX_RUNNER_TOKEN)", sandbox.ErrRunnerUnavailable)
+		return r
 	}
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	h, err := s.sandboxClient.Health(hctx)
-	if err != nil {
-		return fmt.Errorf("cannot start task: sandbox runner unavailable (%w)", err)
+	h, err := client.Health(hctx)
+	switch {
+	case err != nil:
+		r.err = fmt.Errorf("cannot start task: sandbox runner unavailable (%w)", err)
+	case !h.OK || !h.Docker:
+		r.err = fmt.Errorf("cannot start task: %w (health ok=%v docker=%v)", sandbox.ErrDockerUnavailable, h.OK, h.Docker)
+	default:
+		r.health = h
 	}
-	if !h.OK || !h.Docker {
-		return fmt.Errorf("cannot start task: %w (health ok=%v docker=%v)", sandbox.ErrDockerUnavailable, h.OK, h.Docker)
+	return r
+}
+
+func (r sandboxReadiness) check(profile string) error {
+	if r.err != nil || profile != db.WorkerMemoryProfileHeavy {
+		return r.err
+	}
+	if !r.required {
+		return fmt.Errorf("worker_memory_profile=heavy requires ARTEX_SANDBOX=required")
+	}
+	p := r.health.WorkerMemoryProfiles
+	if p == nil || !p.HeavyEnabled || p.StandardMiB <= 0 || p.HeavyMiB <= p.StandardMiB ||
+		p.HeavyMiB < sandbox.MinWorkerMemoryMiB || p.HeavyMiB > sandbox.MaxWorkerMemoryMiB {
+		return fmt.Errorf("heavy worker memory profile is not enabled on the sandbox runner (set %s)", sandbox.EnvWorkerHeavyMemoryMiB)
 	}
 	return nil
+}
+
+func (s *Server) checkSandboxReady(ctx context.Context) error {
+	return s.checkSandboxWorkerMemoryProfile(ctx, db.WorkerMemoryProfileStandard)
+}
+
+func (s *Server) checkSandboxWorkerMemoryProfile(ctx context.Context, profile string) error {
+	return probeSandbox(ctx, s.sandboxMode, s.sandboxClient).check(profile)
+}
+
+// workerMemoryProfilesResponse reports what the sandbox runner currently accepts
+// so the new-task form only offers an enabled heavy profile.
+type workerMemoryProfilesResponse struct {
+	StandardMiB     int64 `json:"standard_mib,omitempty"`
+	HeavyMiB        int64 `json:"heavy_mib,omitempty"`
+	HeavyAvailable  bool  `json:"heavy_available"`
+	SandboxRequired bool  `json:"sandbox_required"`
+}
+
+func (s *Server) getWorkerMemoryProfiles(w http.ResponseWriter, r *http.Request) {
+	out := workerMemoryProfilesResponse{SandboxRequired: s.sandboxMode == sandbox.ModeRequired}
+	if s.sandboxMode != sandbox.ModeRequired || s.sandboxClient == nil {
+		writeJSON(w, 200, out)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	rdy := probeSandbox(ctx, s.sandboxMode, s.sandboxClient)
+	h := rdy.health
+	if h.WorkerMemoryProfiles != nil {
+		out.StandardMiB = h.WorkerMemoryProfiles.StandardMiB
+		out.HeavyMiB = h.WorkerMemoryProfiles.HeavyMiB
+		out.HeavyAvailable = rdy.check(db.WorkerMemoryProfileHeavy) == nil
+	}
+	writeJSON(w, 200, out)
 }
 
 // Kill stops commands but keeps the worker's bind/subPath mount and proxy alive.

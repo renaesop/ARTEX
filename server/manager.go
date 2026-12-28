@@ -75,6 +75,7 @@ type Task struct {
 	PlanQuietMode        bool                   `json:"plan_quiet_mode"`        // planner quiet-mode switch (#86), editable mid-run
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset coverage feature switch (fixed at creation, on by default)
 	TaskMode             string                 `json:"task_mode"`              // "goal" (default), "coverage" (Active-SLAM frontier) or "ctf" (isolated lab)
+	WorkerMemoryProfile  string                 `json:"worker_memory_profile"`  // immutable worker memory profile (standard|heavy)
 	CoverageProfile      string                 `json:"coverage_profile,omitempty"`
 	CoverageRiskClasses  []string               `json:"coverage_risk_classes,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
@@ -93,8 +94,17 @@ type Task struct {
 	// between bumps it, and the stale read is discarded and retried
 	// instead of reinstalling a stop the commit already lifted.
 	lifecycleGen atomic.Uint64
-	// Protected by Server.concMu until a local pause finishes cleanup and persistence.
+	// chatActive keeps a heavy task's concurrency slot reserved while its main-agent
+	// chat turn is running, even if the task lifecycle reaches a terminal state.
+	chatActive atomic.Bool
+	// Protected by Server.concMu until a pause finishes cleanup and persistence.
 	localPauseIncomplete bool
+	// Only automatic parking may enqueue after a failed runner cleanup.
+	// An explicit Pause must never turn into automatic admission.
+	sandboxParkPending bool
+	// Protected by Server.concMu. An unstarted task held behind the engine
+	// barrier still needs a durable queue entry after a failed write.
+	pendingQueueMode string
 	// Mirrored-stop cleanup ownership. When a pause, queue hold or terminal
 	// state is mirrored from the persisted row, installMirroredStopCleanup
 	// stores a fresh ownership token in mirroredStopCleanupPending before
@@ -512,6 +522,8 @@ const (
 	defaultConcurrencyLimit = 5
 )
 
+var heavyConcurrencyWarnOnce sync.Once
+
 // Values of the two evidence settings while no value is saved. An HTTP finding
 // proves a goal only with captured traffic bound to it (prove_goal, the S1
 // verification of a finding), so an installation records traffic and lets agents
@@ -536,6 +548,23 @@ func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
 		}
 	}
 	return true, limit
+}
+
+// HeavyConcurrencyLimit returns the optional cap on simultaneously running heavy
+// worker-memory tasks. Zero disables the independent cap.
+func (m *Manager) HeavyConcurrencyLimit() int {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_HEAVY_TASK_CONCURRENCY"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 100 {
+		heavyConcurrencyWarnOnce.Do(func() {
+			log.Printf("[concurrency] ignoring invalid ARTEX_HEAVY_TASK_CONCURRENCY=%q (want 0..100)", raw)
+		})
+		return 0
+	}
+	return n
 }
 
 // SetConcurrency persists the running-task concurrency cap. limit<1 becomes defaultConcurrencyLimit.
@@ -1421,6 +1450,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		PlanQuietMode:       pt.PlanQuietMode,
 		CoverageEnabled:     pt.CoverageEnabled,
 		TaskMode:            pt.TaskMode,
+		WorkerMemoryProfile: pt.WorkerMemoryProfile,
 		CoverageProfile:     pt.CoverageProfile,
 		CoverageRiskClasses: append([]string(nil), pt.CoverageRiskClasses...),
 		FirstRunAt:          unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),

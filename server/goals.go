@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 type goalSpec struct {
@@ -85,7 +86,45 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	s.engine.Run(s.ctx, t)
+	// Decomposition can outlive the original health check. Do the new probe
+	// outside concMu so Pause can cancel this generation while it is in flight.
+	ready := s.engine.sandboxReadiness(ctx)
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	lifecycle := t.lifecycleSnapshot()
+	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) || s.engine.IsPaused(t.ID) || lifecycle.Paused || lifecycle.Queued || lifecycle.Status == "paused" || isTerminalStatus(lifecycle.Status) || s.engine.Started(t.ID) {
+		return
+	}
+	if ready.check(taskWorkerMemoryProfile(t)) == nil && s.hasExecutionSlot(t, true) && s.engine.runAdmitted(s.ctx, t) {
+		return
+	}
+	// Goal nodes are already committed. Retrying bootstrap would create them twice.
+	s.engine.holdExecution(t.ID, agent.Causef("queued_for_admission", "waiting for admission", "goals are ready and execution will resume when capacity, model and runner are available"))
+	s.queueHeldTask(t, lifecycle.Status, "resume")
+}
+
+// Caller holds concMu and has already stopped admission. Preserve the FIFO
+// position if the previous write committed but its response was lost.
+func (s *Server) queueHeldTask(t *Task, status, mode string) {
+	t.pendingQueueMode = mode
+	if err := s.m.ApplyTaskAdmission(t.ID, status, status, true, mode, true, false, false); err != nil {
+		log.Printf("[concurrency] task %s pending %s queue write: %v", t.ID, mode, err)
+		return
+	}
+	t.pendingQueueMode = ""
+	s.engine.startDeadlineCoordinator(s.ctx, t)
+}
+
+// Caller holds concMu. A rule-only chat can use a free slot without a model.
+func (s *Server) hasExecutionSlot(t *Task, requireModel bool) bool {
+	enabled, limit := s.m.ConcurrencyLimit()
+	heavyLimit := s.m.HeavyConcurrencyLimit()
+	heavyLimited := heavyLimit > 0 && taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy
+	if requireModel && (enabled || heavyLimited) && !s.engine.ReadyFor(t) {
+		return false
+	}
+	running, heavy := s.runningTaskCounts(t.ID, enabled, heavyLimited)
+	return (!enabled || running < limit) && (!heavyLimited || heavy < heavyLimit)
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -105,6 +144,9 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	// the slot for a successor over the predecessor's still-active
 	// workers. The cleanup clears the marker and, for a genuine slot
 	// release, triggers a fresh reconcile.
+	if t.chatActive.Load() || t.localPauseIncomplete {
+		return true
+	}
 	lifecycle := t.lifecycleSnapshot()
 	barrier := s.engine.IsPaused(t.ID)
 	// Deletion temporarily pauses the Engine but has not committed yet. Preserve
@@ -115,7 +157,9 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	stopped := lifecycle.Queued || lifecycle.Paused || isTerminalStatus(lifecycle.Status)
 	readyOrActive := false
 	if !stopped && !deleting && !barrier {
-		readyOrActive = s.engine.ReadyFor(t) || s.engine.ActiveLLMCalls(t.ID) > 0
+		// The runner can still be executing commands after the provider
+		// goes offline. Keep each slot until its own cleanup is confirmed.
+		readyOrActive = (s.engine.sandboxMode == sandbox.ModeRequired && s.engine.Started(t.ID)) || s.engine.ReadyFor(t) || s.engine.ActiveLLMCalls(t.ID) > 0
 	}
 	if s.occupiesSlotCheckpoint != nil {
 		s.occupiesSlotCheckpoint(t)
@@ -124,12 +168,20 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 		return true
 	}
 	if stopped {
-		return false
+		// Terminal publication precedes cancellation of sibling workers.
+		return isTerminalStatus(lifecycle.Status) && taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy && s.engine.inflightCount(t.ID) > 0
 	}
 	if deleting {
 		return true
 	}
 	return !barrier && readyOrActive
+}
+
+func taskWorkerMemoryProfile(t *Task) string {
+	if t != nil && t.WorkerMemoryProfile == db.WorkerMemoryProfileHeavy {
+		return db.WorkerMemoryProfileHeavy
+	}
+	return db.WorkerMemoryProfileStandard
 }
 
 // dischargePendingMirroredCleanup runs Engine cleanup for a mirrored-stop
@@ -148,20 +200,28 @@ func (s *Server) dischargePendingMirroredCleanup(t *Task) error {
 	}
 	if err := s.engine.pause(t.ID, agent.AbortPersistedStop); err != nil {
 		t.localPauseIncomplete = true
-		return fmt.Errorf("local process cleanup incomplete; retry pause before resuming: %w", err)
+		return fmt.Errorf("process cleanup incomplete; retry pause before resuming: %w", err)
 	}
 	t.supersedeMirroredStopCleanup()
 	return nil
 }
 
-func (s *Server) runningTaskCount(excludeID string) int {
-	count := 0
+// Count both limits from the same lifecycle observation for each task.
+func (s *Server) runningTaskCounts(excludeID string, globalLimit, heavyLimit bool) (running, heavy int) {
+	if !globalLimit && !heavyLimit {
+		return 0, 0
+	}
 	for _, task := range s.m.List() {
-		if task.ID != excludeID && s.occupiesConcurrencySlot(task) {
-			count++
+		isHeavy := taskWorkerMemoryProfile(task) == db.WorkerMemoryProfileHeavy
+		if task.ID == excludeID || (!globalLimit && !isHeavy) || !s.occupiesConcurrencySlot(task) {
+			continue
+		}
+		running++
+		if isHeavy {
+			heavy++
 		}
 	}
-	return count
+	return running, heavy
 }
 
 // admitTask is the single admission path for new, resumed, rerun and follow-up
@@ -194,6 +254,13 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
+	// Bind the initial probe to this execution. A pause, even followed
+	// by a quick resume, invalidates the old bootstrap decision.
+	probeCtx := s.ctx
+	if mode == "bootstrap" {
+		probeCtx = s.engine.execContextFor(s.ctx, t.ID)
+	}
+	readiness := s.engine.sandboxReadiness(probeCtx)
 	unlock, err := s.lockTaskControl(t, mode)
 	if err != nil {
 		return false, err
@@ -203,6 +270,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		return false, errLocalPauseIncomplete
 	}
 	lifecycle := t.lifecycleSnapshot()
+	if mode == "bootstrap" && (probeCtx.Err() != nil || lifecycle.Paused || lifecycle.Queued || isTerminalStatus(lifecycle.Status) || s.engine.Started(t.ID)) {
+		return lifecycle.Queued, nil
+	}
 	if requireOpenGoal && lifecycle.Status != "done" {
 		// The done check in doneWithOpenGoal ran before concMu. A delayed
 		// Resume must not revive a task that has since reached timeout or
@@ -261,6 +331,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	engineWasPaused := s.engine.IsPaused(t.ID)
 	pendingCleanup := t.mirroredStopCleanupOwed()
 	enabled, limit := s.m.ConcurrencyLimit()
+	heavyLimit := s.m.HeavyConcurrencyLimit()
+	profile := taskWorkerMemoryProfile(t)
+	heavyLimited := heavyLimit > 0 && profile == db.WorkerMemoryProfileHeavy
 	ready := s.engine.ReadyFor(t)
 
 	// Work added to a task that is already admitted only needs a wake-up. This
@@ -269,7 +342,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	// planner/workers are still live. Still compare-and-commit the persisted
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
-	if !wasTerminal && !wasPaused && !wasQueued && !pendingCleanup && s.engine.Started(t.ID) && (!enabled || ready) {
+	if !wasTerminal && !wasPaused && !wasQueued && !pendingCleanup && s.engine.Started(t.ID) && (!(enabled || heavyLimited) || ready) {
 		// expectedPaused is false: this wake-up must not clear a pause
 		// recorded only in the database since the task started.
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, false, false); err != nil {
@@ -279,7 +352,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 			return false, err
 		}
 		s.clearPausedSandboxSeen(t.ID)
-		s.startAdmittedTask(t, "resume")
+		t.Notify()
 		return false, nil
 	}
 
@@ -294,23 +367,33 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		}
 	}
 
-	readyBacklog := enabled && s.hasReadyQueuedTask(t.ID)
-	atCapacity := enabled && s.runningTaskCount(t.ID) >= limit
-	shouldQueue := enabled && (!ready || readyBacklog || atCapacity)
+	unavailable := readiness.check(profile) != nil
+	running, heavy := s.runningTaskCounts(t.ID, enabled, heavyLimit > 0)
+	heavyFull := heavyLimit > 0 && heavy >= heavyLimit
+	heavyAtCapacity := heavyLimited && heavyFull
+	atCapacity := enabled && running >= limit
+	heavyBlocked := heavyFull || readiness.check(db.WorkerMemoryProfileHeavy) != nil
+	readyBacklog := (enabled || heavyLimited) && s.hasReadyQueuedTaskFor(t.ID, heavyBlocked, !enabled)
+	shouldQueue := unavailable || atCapacity || heavyAtCapacity || (enabled || heavyLimited) && (!ready || readyBacklog)
 
 	// Install the execution barrier before reviving a terminal/paused task. Without
 	// this ordering, its already-running worker loops can claim the newly-opened
 	// intent in the gap between status=running and queued=true.
 	if shouldQueue || wasTerminal || wasPaused || wasQueued || pendingCleanup {
-		if err := s.engine.pause(t.ID, agent.Causef("queued_for_admission", "task waiting for admission to run",
-			"the task is waiting on the concurrency queue or for its admission status to commit; this execution has stopped, and intents are claimed again only once it holds a run slot")); err != nil {
-			// Local cleanup could not confirm the predecessor run's
+		cause := agent.Causef("queued_for_admission", "task waiting for admission to run",
+			"the task is waiting on the concurrency queue or for its admission status to commit; this execution has stopped, and intents are claimed again only once it holds a run slot")
+		// A new task has no previous execution to stop. Even an offline
+		// runner must allow the panel to park it in the persistent queue.
+		if !wasTerminal && !wasPaused && !pendingCleanup && !s.engine.Started(t.ID) && !t.chatActive.Load() && s.engine.sandboxMode == sandbox.ModeRequired {
+			s.engine.holdExecution(t.ID, cause)
+		} else if err := s.engine.pause(t.ID, cause); err != nil {
+			// Cleanup could not confirm the predecessor run's
 			// processes stopped. Record it like an explicit Pause does
 			// and refuse admission: persisting running and lifting the
 			// barrier would let a successor overlap those processes.
 			// The operator retries Pause to finish cleanup, then Resume.
 			t.localPauseIncomplete = true
-			return false, fmt.Errorf("local process cleanup incomplete; retry pause before resuming: %w", err)
+			return false, fmt.Errorf("process cleanup incomplete; retry pause before resuming: %w", err)
 		}
 		// This admission ran the predecessor cleanup itself, so any
 		// pending mirrored-stop obligation is discharged: supersede its
@@ -334,7 +417,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	// writing paused=false over it.
 	expectedPaused := lifecycle.Paused || requirePaused
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, requireOpenGoal, expectedPaused); err != nil {
-		if !engineWasPaused && !wasPaused && !wasQueued {
+		if mode == "bootstrap" && !requirePaused && !wasQueued && !wasPaused {
+			// The task is already visible and launchTask has no caller to retry it.
+			s.engine.holdExecution(t.ID, agent.Causef("queued_for_admission", "waiting for admission", "the initial admission write will be retried"))
+			t.pendingQueueMode = "bootstrap"
+		} else if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
 		return false, err
@@ -375,6 +462,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		if !wasQueued {
 			summary := fmt.Sprintf("Queued: concurrency limit %d reached; starts automatically once a slot frees up", limit)
 			switch {
+			case readiness.err != nil:
+				summary = "Queued: sandbox runner unavailable. Execution will start when the runner recovers."
+			case unavailable:
+				summary = "Queued: heavy worker memory profile is unavailable on the sandbox runner; starts automatically once the profile is available"
+			case heavyAtCapacity:
+				summary = fmt.Sprintf("Queued: heavy task concurrency limit %d reached; starts automatically once a heavy slot frees up", heavyLimit)
 			case !ready:
 				summary = "Queued: no runnable LLM configuration right now; starts automatically once one is available"
 			case readyBacklog:
@@ -384,13 +477,23 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		}
 		return true, nil
 	}
-	s.startAdmittedTask(t, mode)
+	if !s.startAdmittedTask(t, mode) {
+		return false, fmt.Errorf("task %s could not start during deletion or shutdown", t.ID)
+	}
 	return false, nil
 }
 
-func (s *Server) hasReadyQueuedTask(excludeID string) bool {
+func (s *Server) hasReadyQueuedTaskFor(excludeID string, queuedHeavyBlocked, heavyOnly bool) bool {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
+		if heavyOnly && taskWorkerMemoryProfile(task) != db.WorkerMemoryProfileHeavy {
+			continue
+		}
+		if queuedHeavyBlocked && taskWorkerMemoryProfile(task) == db.WorkerMemoryProfileHeavy {
+			// Standard tasks may bypass a heavy task only while the heavy
+			// slot or runner capability is unavailable. Eligible predecessors keep FIFO.
+			continue
+		}
 		// A task with mirrored-stop cleanup still pending is ineligible
 		// for FIFO promotion, so it does not hold a ready backlog place
 		// either. The marker load is last, after the lifecycle and
@@ -402,10 +505,10 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	return false
 }
 
-func (s *Server) startAdmittedTask(t *Task, mode string) {
+func (s *Server) startAdmittedTask(t *Task, mode string) bool {
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
-			return
+			return false
 		}
 		// A first-run task may have kept the Engine pause barrier while waiting
 		// in the concurrency queue. Clear it only after operation admission, or
@@ -418,22 +521,58 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 			defer s.engine.decInflight(t.ID)
 			s.startTaskEngine(t)
 		}()
-		return
+		return true
 	}
-	s.engine.Run(s.ctx, t)
+	if !s.engine.runAdmitted(s.ctx, t) {
+		return false
+	}
 	s.engine.Resume(t)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
 	// coordinator's marker and the next real call will stamp a fresh deadline.
 	s.engine.startDeadlineCoordinator(s.ctx, t)
+	return true
+}
+
+// A failed automatic stop retains its slot and its execution barrier.
+// Only persist the queue entry once the runner confirms the stop, so
+// another panel restart cannot mistake a live worker for a safe waiter.
+// Caller holds concMu.
+func (s *Server) parkSandboxTask(ctx context.Context, t *Task, mode string, cause error) error {
+	state := t.lifecycleSnapshot()
+	t.localPauseIncomplete, t.sandboxParkPending = true, true
+	s.engine.holdExecution(t.ID, cause)
+	if err := s.engine.killSandboxTaskContext(ctx, t.ID); err != nil {
+		return err
+	}
+	if !state.Paused && !state.Queued && state.Status != "paused" && !isTerminalStatus(state.Status) {
+		if err := s.m.ApplyTaskAdmission(t.ID, state.Status, state.Status, true, mode, false, false, false); err != nil {
+			return err
+		}
+	}
+	t.localPauseIncomplete, t.sandboxParkPending = false, false
+	return nil
 }
 
 func (s *Server) reconcileConcurrency() {
+	if s.engine == nil {
+		return
+	}
+	// A queue that appeared during this snapshot can wait for the next
+	// pass. Never wait for runner health with the scheduler locked.
+	var readiness *sandboxReadiness
+	for _, task := range s.m.List() {
+		if task.lifecycleSnapshot().Queued {
+			r := s.engine.sandboxReadiness(s.ctx)
+			readiness = &r
+			break
+		}
+	}
 	var mirrorStops []*Task
 	func() {
 		s.concMu.Lock()
 		defer s.concMu.Unlock()
-		mirrorStops = s.reconcileConcurrencyLocked()
+		mirrorStops = s.reconcileConcurrencyLocked(readiness)
 	}()
 	// Persisted-stop reconciliation for rejected dequeues runs after the
 	// scheduler lock is released: its bounded database read and worker
@@ -448,17 +587,48 @@ func (s *Server) reconcileConcurrency() {
 // reconcileConcurrencyLocked is reconcileConcurrency with concMu held. It
 // returns the tasks whose persisted stop must be mirrored once the lock
 // is released.
-func (s *Server) reconcileConcurrencyLocked() []*Task {
+func (s *Server) reconcileConcurrencyLocked(readiness *sandboxReadiness) []*Task {
+	if s.restoringTasks.Load() {
+		return nil
+	}
 	var mirrorStops []*Task
 	enabled, limit := s.m.ConcurrencyLimit()
+	heavyLimit := s.m.HeavyConcurrencyLimit()
 
 	// A task whose provider chain becomes unavailable cannot do useful work and
 	// must not reserve a limited running slot forever. Park it persistently so a
 	// later profile edit/recovery can re-enter through the same FIFO path.
-	if enabled {
-		for _, task := range s.m.List() {
+	remote := s.engine.sandboxMode == sandbox.ModeRequired
+	if enabled || heavyLimit > 0 || remote {
+		tasks := s.m.List()
+		for offset := range tasks {
+			// Rotate past failed remote stops so one unavailable worker
+			// cannot starve other cleanup attempts.
+			i := (s.sandboxStopCursor + offset) % len(tasks)
+			task := tasks[i]
 			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			if remote && task.localPauseIncomplete {
+				if task.chatActive.Load() || s.engine.IsDeleting(task.ID) || task.mirroredStopCleanupOwed() {
+					continue
+				}
+				if lifecycle.Paused || lifecycle.Status == "paused" {
+					if s.engine.killSandboxTask(task.ID) == nil {
+						task.localPauseIncomplete, task.sandboxParkPending = false, false
+					}
+				} else if task.sandboxParkPending {
+					if err := s.parkSandboxTask(context.Background(), task, s.resumeAdmissionMode(task), agent.AbortPausedOnReload); err != nil {
+						log.Printf("[concurrency] task %s pending stop: %v", task.ID, err)
+					}
+				} else {
+					continue // operator pause failed to persist
+				}
+				s.sandboxStopCursor = i + 1
+				break
+			}
+			if !enabled && (heavyLimit == 0 || taskWorkerMemoryProfile(task) != db.WorkerMemoryProfileHeavy) {
+				continue
+			}
+			if task.chatActive.Load() || lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
@@ -470,16 +640,30 @@ func (s *Server) reconcileConcurrencyLocked() []*Task {
 			if task.mirroredStopCleanupOwed() {
 				continue
 			}
+			// Limit remote parking to one bounded Kill per scheduler pass.
+			// Remaining tasks retain their slots until their turn.
 			mode := s.resumeAdmissionMode(task)
-			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
-				"the task currently cannot resolve a runnable Planner/Worker LLM and has released its concurrency slot; it continues in queue order once the configuration recovers"))
-			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
+			cause := agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
+				"the task cannot resolve a runnable Planner/Worker LLM and will continue in queue order when its configuration recovers")
+			if remote {
+				s.sandboxStopCursor = i + 1
+				if err := s.parkSandboxTask(context.Background(), task, mode, cause); err != nil {
+					log.Printf("[concurrency] task %s pending stop: %v", task.ID, err)
+					break
+				}
+			} else if err := s.engine.pause(task.ID, cause); err != nil {
+				task.localPauseIncomplete = true
+				continue
+			} else if err := s.m.EnqueueTask(task.ID, mode); err != nil {
 				s.engine.Resume(task)
 				log.Printf("[concurrency] task %s failed to enqueue due to LLM unavailability: %v", task.ID, err)
 				continue
 			}
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
 				Summary: "Queued: no runnable LLM configuration right now; starts automatically once one is available"})
+			if remote {
+				break
+			}
 		}
 	}
 
@@ -490,6 +674,21 @@ func (s *Server) reconcileConcurrencyLocked() []*Task {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
+		if mode := task.pendingQueueMode; mode != "" {
+			switch {
+			case s.engine.IsDeleting(task.ID):
+				continue // deletion can still roll back
+			case lifecycle.Paused || lifecycle.Queued || lifecycle.Status == "paused" || isTerminalStatus(lifecycle.Status) ||
+				task.localPauseIncomplete || s.engine.Started(task.ID) || !s.engine.IsPaused(task.ID) || task.mirroredStopCleanupOwed():
+				task.pendingQueueMode = ""
+			default:
+				s.queueHeldTask(task, lifecycle.Status, mode)
+				if task.pendingQueueMode != "" {
+					mirrorStops = append(mirrorStops, task)
+				}
+				continue // probe runner health on the next pass
+			}
+		}
 		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
@@ -515,10 +714,13 @@ func (s *Server) reconcileConcurrencyLocked() []*Task {
 		}
 		return queued[i].task.ID < queued[j].task.ID
 	})
+	running, runningHeavy := s.runningTaskCounts("", enabled, heavyLimit > 0)
 	slots := len(queued)
 	if enabled {
-		slots = limit - s.runningTaskCount("")
+		slots = limit - running
 	}
+	heavySlots := heavyLimit - runningHeavy
+
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
@@ -536,7 +738,14 @@ func (s *Server) reconcileConcurrencyLocked() []*Task {
 			mirrorStops = append(mirrorStops, task)
 			continue
 		}
-		if lifecycle.Paused || lifecycle.Status == "paused" || (enabled && !s.engine.ReadyFor(task)) {
+		heavy := taskWorkerMemoryProfile(task) == db.WorkerMemoryProfileHeavy
+		if lifecycle.Paused || lifecycle.Status == "paused" || (enabled || heavy && heavyLimit > 0) && !s.engine.ReadyFor(task) {
+			continue
+		}
+		if heavy && heavyLimit > 0 && heavySlots <= 0 {
+			continue
+		}
+		if readiness == nil || readiness.check(taskWorkerMemoryProfile(task)) != nil {
 			continue
 		}
 		// The held task itself is ineligible for promotion while its
@@ -586,11 +795,19 @@ func (s *Server) reconcileConcurrencyLocked() []*Task {
 			log.Printf("[concurrency] task %s dequeue cleanup incomplete: %v", task.ID, err)
 			s.engine.decInflight(task.ID)
 			slots--
+			if heavy {
+				heavySlots--
+			}
 			continue
 		}
-		s.startAdmittedTask(task, mode)
+		started := s.startAdmittedTask(task, mode)
 		s.engine.decInflight(task.ID)
-		slots--
+		if started {
+			slots--
+			if heavy && heavyLimit > 0 {
+				heavySlots--
+			}
+		}
 	}
 	return mirrorStops
 }

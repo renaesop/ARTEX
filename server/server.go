@@ -123,7 +123,9 @@ type Server struct {
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
-	concMu sync.Mutex
+	concMu            sync.Mutex
+	restoringTasks    atomic.Bool // prevent startup ticks from passing unconfirmed stops
+	sandboxStopCursor int         // under concMu, rotate retries past an unavailable worker
 	// mirroredStopCleanupWaitCheckpoint is a test checkpoint (nil in
 	// production) fired just before cleanupMirroredStop waits on concMu,
 	// so the lock-wait cancellation test can cancel at the exact point
@@ -462,7 +464,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	m.SetTerminalHook(s.releaseFinishedTask)
 	s.restoreTaskRuntimes()
 	s.startStaleSandboxReap()
-	go s.reconcileConcurrency()
+	if ctx.Err() == nil {
+		go s.reconcileConcurrency()
+	}
 	s.startTaskArchiveWorker()
 	s.startDreamer()
 	s.startDNSLogWatcher()
@@ -527,8 +531,11 @@ func (s *Server) scheduleActivityReplayRetryWith(tasks []*Task, attempts int, de
 }
 
 func (s *Server) restoreTaskRuntimes() {
+	s.restoringTasks.Store(true)
+	defer s.restoringTasks.Store(false)
 	m := s.m
-	var replayRetry []*Task
+	var replayRetry, terminalHeavy []*Task
+	heavyLimit := m.HeavyConcurrencyLimit()
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
@@ -555,13 +562,21 @@ func (s *Server) restoreTaskRuntimes() {
 		} else if n > 0 {
 			log.Printf("[activity] task %s stored %d activities recovered from the outbox", t.ID, n)
 		}
-		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		if lifecycle.Paused || lifecycle.Status == "paused" {
+			s.concMu.Lock()
+			if state := t.lifecycleSnapshot(); state.Paused || state.Status == "paused" {
+				if err := s.engine.pause(t.ID, agent.AbortPausedOnReload); err != nil {
+					t.localPauseIncomplete = true
+				}
+			}
+			s.concMu.Unlock()
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
 		if !isTerminalStatus(lifecycle.Status) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
+		} else if heavyLimit > 0 && s.engine.sandboxMode == sandbox.ModeRequired && taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy {
+			terminalHeavy = append(terminalHeavy, t)
 		}
 	}
 	s.scheduleActivityReplayRetry(replayRetry)
@@ -569,10 +584,116 @@ func (s *Server) restoreTaskRuntimes() {
 	// only the active UI task left other non-queued tasks counted as concurrency
 	// occupants without live loops, which could permanently block the persistent
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
+	toRestore := make([]*Task, 0)
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
-			s.engine.Run(s.ctx, t)
+		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) && !lifecycle.Paused && lifecycle.Status != "paused" {
+			toRestore = append(toRestore, t)
+		}
+	}
+	sort.SliceStable(toRestore, func(i, j int) bool {
+		if toRestore[i].CreatedAt != toRestore[j].CreatedAt {
+			return toRestore[i].CreatedAt < toRestore[j].CreatedAt
+		}
+		li, erri := strconv.ParseInt(toRestore[i].ID, 10, 64)
+		lj, errj := strconv.ParseInt(toRestore[j].ID, 10, 64)
+		if erri == nil && errj == nil && li != lj {
+			return li < lj
+		}
+		return toRestore[i].ID < toRestore[j].ID
+	})
+	if len(toRestore) == 0 && len(terminalHeavy) == 0 {
+		return
+	}
+	readiness := s.engine.sandboxReadiness(s.ctx)
+	// Count live occupants, excluding the dormant rows about to be restored.
+	// A chat or explicit admission can win while startup probes the runner.
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	heavyStarted := 0
+	for _, t := range m.List() {
+		if taskWorkerMemoryProfile(t) != db.WorkerMemoryProfileHeavy {
+			continue
+		}
+		if t.chatActive.Load() || t.localPauseIncomplete || t.mirroredStopCleanupOwed() || (s.engine.Started(t.ID) && s.occupiesConcurrencySlot(t)) {
+			heavyStarted++
+		}
+	}
+	// Stop workers that must wait before restarting any planners. A panel
+	// restart alone leaves the runner and its background processes alive.
+	// Share one cleanup deadline across the restore pass under concMu.
+	// The scheduler retries unfinished stops, one per tick.
+	stopCtx, cancelStops := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStops()
+	var ready []*Task
+	park := func(t *Task, mode string) {
+		if s.engine.sandboxMode == sandbox.ModeRequired {
+			if err := s.parkSandboxTask(stopCtx, t, mode, agent.AbortPausedOnReload); err != nil {
+				log.Printf("[concurrency] task %s restore pending stop: %v", t.ID, err)
+				if taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy {
+					heavyStarted++
+				}
+			}
+			return
+		}
+		state := t.lifecycleSnapshot()
+		s.engine.holdExecution(t.ID, agent.AbortPausedOnReload)
+		s.queueHeldTask(t, state.Status, mode)
+	}
+	// A panel restart loses the in-flight count, but a command can outlive
+	// terminal publication. Confirm its stop before restoring or dequeuing
+	// successors. A complete inventory avoids probing every historical task.
+	complete := completeSandboxInventory(readiness.health)
+	for _, t := range terminalHeavy {
+		if !isTerminalStatus(t.lifecycleSnapshot().Status) || t.chatActive.Load() || t.localPauseIncomplete ||
+			s.engine.Started(t.ID) || s.engine.IsDeleting(t.ID) || t.mirroredStopCleanupOwed() {
+			continue
+		}
+		if !complete || slices.Contains(readiness.health.TaskIDs, t.ID) {
+			park(t, "resume")
+		}
+	}
+	reserved := 0
+	for _, t := range toRestore {
+		lifecycle := t.lifecycleSnapshot()
+		if lifecycle.Paused || lifecycle.Queued || lifecycle.Status == "paused" || isTerminalStatus(lifecycle.Status) ||
+			s.engine.Started(t.ID) || s.engine.IsPaused(t.ID) || t.localPauseIncomplete || t.mirroredStopCleanupOwed() || s.engine.IsDeleting(t.ID) || t.chatActive.Load() {
+			continue
+		}
+		profile := taskWorkerMemoryProfile(t)
+		heavy := profile == db.WorkerMemoryProfileHeavy
+		full := heavy && heavyLimit > 0 && heavyStarted+reserved >= heavyLimit
+		// Keep the existing local runtime path. Only sandboxed tasks
+		// can lose a queued bootstrap while waiting for a runner.
+		mode := "resume"
+		if s.engine.sandboxMode == sandbox.ModeRequired || heavy {
+			mode = s.resumeAdmissionMode(t)
+		}
+		if mode == "bootstrap" || full || readiness.check(profile) != nil {
+			park(t, mode)
+			continue
+		}
+		ready = append(ready, t)
+		if heavy {
+			reserved++
+		}
+	}
+	for _, t := range ready {
+		heavy := taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy
+		if heavy && heavyLimit > 0 && heavyStarted >= heavyLimit {
+			park(t, "resume")
+			continue
+		}
+		state := t.lifecycleSnapshot()
+		if state.Paused || state.Queued || state.Status == "paused" || isTerminalStatus(state.Status) || s.engine.IsPaused(t.ID) || t.mirroredStopCleanupOwed() {
+			continue
+		}
+		if !s.engine.runAdmitted(s.ctx, t) {
+			if !s.engine.IsDeleting(t.ID) {
+				park(t, "resume")
+			}
+		} else if heavy {
+			heavyStarted++
 		}
 	}
 }
@@ -1152,6 +1273,9 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/tasks", perm.Authenticated, s.listTasks)
 	s.handle(mux, "GET /api/tasks/search", perm.Authenticated, s.searchTaskGoals)
 	s.handle(mux, "POST /api/tasks", perm.Authenticated, s.createTask)
+	// Older panels ignore unknown JSON fields. A distinct route makes a
+	// heavy create fail closed during a mixed-version rollout.
+	s.handle(mux, "POST /api/tasks-heavy", perm.Authenticated, s.createTask)
 	s.handle(mux, "GET /api/skill-gaps", perm.Authenticated, s.skillGaps)
 	s.handle(mux, "GET /api/task-categories", perm.Authenticated, s.pgListTaskCategories)
 	s.handle(mux, "POST /api/task-categories", perm.Authenticated, s.pgCreateTaskCategory)
@@ -1337,6 +1461,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/report", perm.Authenticated, s.getReport)
 	s.handle(mux, "GET /api/chat/mentions", perm.Authenticated, s.searchChatMentions)
 	s.handle(mux, "POST /api/chat", perm.Authenticated, s.chat)
+	s.handle(mux, "GET /api/sandbox/worker-memory-profiles", perm.Authenticated, s.getWorkerMemoryProfiles)
 	s.handle(mux, "POST /api/chat/upload", perm.Authenticated, s.chatUpload) // upload method 1: files land in uploads/ under the conversation/task work dir
 	s.handle(mux, "POST /api/uploads/init", perm.Authenticated, s.chunkUploadInit)
 	s.handle(mux, "GET /api/uploads/{id}", perm.Authenticated, s.chunkUploadStatus)
@@ -1731,10 +1856,10 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// resume the engine for the opened task (idempotent — no-op if already running).
-	// Queued tasks: only set active for viewing; the engine is not started (the concurrency cap holds, reconcile fills freed slots).
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// A task can be visible before bootstrap creates its goals. Viewing it
+	// may wake admitted loops, but must never start them ahead of admission.
+	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued && s.engine.Started(t.ID) {
+		t.Notify()
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -2301,14 +2426,15 @@ type createTaskReq struct {
 	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
 	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
 	TimeoutSeconds       int      `json:"timeout_seconds"`
-	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); lower values are raised to the floor, ARTEX_MIN_PLAN_HEARTBEAT_S (default 600, at least 60)
-	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on (off in ctf mode); false = edge rounds always plan
-	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
-	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default), "coverage" (Active-SLAM frontier mode) or "ctf" (isolated lab or benchmark: no pacing rules for production targets, see docs/ctf-mode.md)
+	LLMRotate            *bool    `json:"llm_rotate"`                      // distribute worker intents across the ordered profiles
+	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`          // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); lower values are raised to the floor, ARTEX_MIN_PLAN_HEARTBEAT_S (default 600, at least 60)
+	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`       // planner quiet-mode switch (#86); omitted = default on (off in ctf mode); false = edge rounds always plan
+	TargetGate           *bool    `json:"target_gate,omitempty"`           // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
+	Turbo                *bool    `json:"turbo,omitempty"`                 // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
+	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"`     // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
+	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`      // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
+	TaskMode             string   `json:"task_mode,omitempty"`             // "goal" (default), "coverage" (Active-SLAM frontier mode) or "ctf" (isolated lab or benchmark: no pacing rules for production targets, see docs/ctf-mode.md)
+	WorkerMemoryProfile  string   `json:"worker_memory_profile,omitempty"` // immutable task worker memory profile: standard (default) or heavy
 	// SkipGoalDecomposition makes the goal, as typed, the single goal of the task, without
 	// the model call that decomposes it. Omitted = false (true in ctf mode).
 	SkipGoalDecomposition *bool `json:"skip_goal_decomposition,omitempty"`
@@ -2404,7 +2530,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid task-level intercept rules: "+err.Error())
 		return
 	}
-	if err := s.checkSandboxReady(r.Context()); err != nil {
+	workerMemoryProfile, err := db.NormalizeWorkerMemoryProfile(req.WorkerMemoryProfile)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if r.URL.Path == "/api/tasks-heavy" && workerMemoryProfile != db.WorkerMemoryProfileHeavy {
+		writeErr(w, http.StatusBadRequest, "tasks-heavy requires worker_memory_profile=heavy")
+		return
+	}
+	if err := s.checkSandboxWorkerMemoryProfile(r.Context(), workerMemoryProfile); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -2440,6 +2575,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
 		CoverageEnabled:     req.CoverageEnabled,
 		TaskMode:            req.TaskMode,
+		WorkerMemoryProfile: workerMemoryProfile,
 		CoverageProfile:     req.CoverageProfile,
 		CoverageRiskClasses: req.CoverageRiskClasses,
 		InterceptRules:      interceptRules,
@@ -5638,23 +5774,58 @@ var (
 	errTaskChatBusy     = errors.New("the main agent is still processing the previous message, please wait")
 )
 
+// The scheduler lock protects this check through chatActive.Store. Chat on
+// a stopped task borrows a slot for just this turn, without resuming it.
+func (s *Server) canStartHeavyChat(t *Task) bool {
+	state := t.lifecycleSnapshot()
+	if state.Queued || t.localPauseIncomplete || t.mirroredStopCleanupOwed() {
+		return false
+	}
+	if !state.Paused && state.Status != "paused" && !isTerminalStatus(state.Status) {
+		return s.engine.Started(t.ID) && !s.engine.IsPaused(t.ID)
+	}
+	return s.hasExecutionSlot(t, false)
+}
+
+// A heavy chat borrows a scheduler slot. As for Resume, wait for cleanup
+// before locking the scheduler and pin the task until chatBusy is published.
+func (s *Server) lockChatAdmission(t *Task, heavy bool) (func(), error) {
+	if heavy {
+		unlock, err := s.lockTaskControl(t, "chat")
+		if err != nil && !errors.Is(err, errSandboxCleanupPending) {
+			return nil, errTaskChatDeleting
+		}
+		return unlock, err
+	}
+	unlock := s.lockTaskSandbox(t.ID)
+	if err := s.checkSandboxCleanup(t.ID); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
 // startTaskChat admits one turn for t's main agent. With an LLM it starts the
 // turn in the background and returns mode "llm"; the steps and the answer
 // stream to the web UI as activity, and turn.Done receives the answer. Without
 // one it answers with the rule handler and returns mode "rule" and the reply.
 // It fails with errTaskChatDeleting or errTaskChatBusy.
 func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, err error) {
+	heavyChat := taskWorkerMemoryProfile(t) == db.WorkerMemoryProfileHeavy
+	useLLM := s.taskRuntimeAvailable(t, "mainagent")
+	// Check the runner before taking the scheduler lock or recording a turn.
+	// Local rule replies need no worker, but heavy tasks still require sandbox mode.
+	if heavyChat && (useLLM || s.sandboxMode != sandbox.ModeRequired) {
+		if err := s.checkSandboxWorkerMemoryProfile(s.ctx, db.WorkerMemoryProfileHeavy); err != nil {
+			return "", "", err
+		}
+	}
 	agentMessage := turn.AgentMessage
 	if agentMessage == "" {
 		agentMessage = turn.Message
 	}
-	// Chat admission shares the per-task sandbox lifecycle lock with the idle
-	// sandbox reaper so a chat cannot start while its paused sandbox is being
-	// deleted (and a delete cannot race a just-admitted chat). Hold the lock
-	// only through admission; the admitted chatBusy flag blocks later reaps.
-	unlockSandbox := s.lockTaskSandbox(t.ID)
-	if err := s.checkSandboxCleanup(t.ID); err != nil {
-		unlockSandbox()
+	unlock, err := s.lockChatAdmission(t, heavyChat)
+	if err != nil {
 		return "", "", err
 	}
 	// Admission is serialized with deletion's chat cancellation. Mark every chat
@@ -5663,13 +5834,21 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	s.chatMu.Lock()
 	if s.engine.IsDeleting(t.ID) || s.m.ResolveTask(t.ID) != t {
 		s.chatMu.Unlock()
-		unlockSandbox()
+		unlock()
 		return "", "", errTaskChatDeleting
 	}
 	if s.chatBusy[t.ID] {
 		s.chatMu.Unlock()
-		unlockSandbox()
+		unlock()
 		return "", "", errTaskChatBusy
+	}
+	if heavyChat && !s.canStartHeavyChat(t) {
+		s.chatMu.Unlock()
+		unlock()
+		return "", "", errors.New("no execution slot available for heavy task chat, retry later")
+	}
+	if heavyChat {
+		t.chatActive.Store(true)
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: turn.Message})
@@ -5682,7 +5861,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	s.chatTurn[t.ID] = s.chatTurnSeq
 	s.clearPausedSandboxSeen(t.ID)
 	s.chatMu.Unlock()
-	unlockSandbox()
+	unlock()
 
 	// The turn belongs to whichever main-agent segment the user is chatting in (any
 	// segment is interactive, like the top-level chat conversations). Stamp every
@@ -5705,7 +5884,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	humanTurn.MainSeg = segPtr
 	s.engine.emitActivity(t, humanTurn)
 	var ma *agent.MainAgent
-	if s.taskRuntimeAvailable(t, "mainagent") {
+	if useLLM {
 		ma = s.agentsForTask(t).main
 	}
 	if ma != nil {
@@ -5718,6 +5897,9 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			var answer string
 			var turnErr error
 			defer func() {
+				if heavyChat && s.m.HeavyConcurrencyLimit() > 0 {
+					s.stopIdleChatWorker(t)
+				}
 				s.finishTaskChat(t.ID, cancel)
 				if turn.Done != nil {
 					turn.Done(answer, turnErr)
@@ -5806,9 +5988,30 @@ func (s *Server) cancelTaskChatTurn(taskID string, turn uint64, cause error) boo
 	return cancel != nil
 }
 
+// A shell command may leave background processes after the final reply.
+// Serialize with Resume so cleanup cannot stop a newly admitted worker.
+func (s *Server) stopIdleChatWorker(t *Task) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	state := t.lifecycleSnapshot()
+	if !state.Paused && state.Status != "paused" && !state.Queued && !isTerminalStatus(state.Status) {
+		return
+	}
+	if err := s.engine.killSandboxTask(t.ID); err != nil && !t.localPauseIncomplete {
+		// Transfer the reservation to the scheduler's stop retry before
+		// finishTaskChat clears chatActive.
+		t.localPauseIncomplete, t.sandboxParkPending = true, true
+	}
+}
+
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
 	cancel(agent.AbortChatTurnFinished)
 	s.chatMu.Lock()
+	if s.m != nil {
+		if t, ok := s.m.Task(taskID); ok {
+			t.chatActive.Store(false)
+		}
+	}
 	delete(s.chatBusy, taskID)
 	delete(s.chatCancel, taskID)
 	delete(s.chatTurn, taskID)
